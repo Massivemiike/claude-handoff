@@ -43,6 +43,13 @@ digit replaced by `-`.
 - **Between PCs** everything in the table has to travel, and every folder path inside the
   record and the transcript has to be rewritten for the new PC.
 
+**Leftover folders.** When you switch accounts, the app can create the new organization's
+folder under the *old* account id a moment before it learns the new one. That folder looks
+like a second organization of the old account, but the app never reads it, so conversations
+written there never appear. Claude Handoff spots these (the same organization id under several
+accounts, where another account is the one actually using it), labels them
+`LEFTOVER FOLDER`, leaves them out of `--to all`, and warns before writing into one.
+
 Claude Handoff never reads or copies sign-in tokens or credentials.
 
 ## What export puts in the zip

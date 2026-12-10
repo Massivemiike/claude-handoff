@@ -174,6 +174,20 @@ def index_transcripts(projects_dirs: list[Path]) -> dict[str, Path]:
     return index
 
 
+def active_org(root: Path) -> str | None:
+    """The organization the app last had open. Reads that one id only."""
+    try:
+        text = (root / "config.json").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    m = re.search(r'"lastActiveOrgUuid"\s*:\s*"([0-9a-fA-F-]{36})"', text)
+    return m.group(1).lower() if m else None
+
+
+# Files the desktop app itself writes into an organization folder once the account really uses it there.
+APP_MARKERS = ("account-plugins-sent.json", "waiting-input")
+
+
 def signed_in_account(root: Path) -> str | None:
     """The account the app last signed in to. Reads that one id only."""
     try:
@@ -276,6 +290,7 @@ class Account:
     path: Path
     signed_in: bool = False
     multi_org: bool = False
+    leftover: bool = False  # a folder the app made during an account switch and never reads
     sessions: list[Session] = field(default_factory=list)
     unreadable: list[str] = field(default_factory=list)
 
@@ -314,7 +329,37 @@ def scan(data_roots: list[Path], projects_dirs: list[Path]) -> list[Account]:
                     acct.sessions.append(Session(f, data, primary, extras))
                 acct.sessions.sort(key=lambda s: s.activity, reverse=True)
                 accounts.append(acct)
+        mark_leftovers([a for a in accounts if a.root == root], active, active_org(root))
     return accounts
+
+
+def mark_leftovers(accounts: list[Account], active_acct: str | None, active_org_id: str | None) -> None:
+    """Flag organization folders that belong to a different account.
+
+    When you switch accounts, the desktop app can create a folder for the NEW organization under the
+    OLD account id a moment before it learns the new account id. That folder looks like a second
+    organization of the old account, but the app never reads it: anything written there is invisible.
+    The same organization id then sits under several accounts. Its real owner is the account the app
+    is using it with (signed in there now, or app files in the folder), or else the account for which
+    it is the only organization. The copies under other accounts are leftovers.
+    """
+    by_org: dict[str, list[Account]] = {}
+    for a in accounts:
+        by_org.setdefault(a.org_id.lower(), []).append(a)
+    for org, group in by_org.items():
+        if len(group) < 2:
+            continue
+
+        def used(a: Account) -> bool:
+            if a.account_id.lower() == active_acct and org == active_org_id:
+                return True
+            return any((a.path / m).exists() for m in APP_MARKERS)
+
+        owners = [a for a in group if used(a)] or [a for a in group if not a.multi_org]
+        if owners:
+            for a in group:
+                if a not in owners and not used(a):
+                    a.leftover = True
 
 
 def status_in(target: Account, s: Session) -> str:
@@ -352,7 +397,14 @@ def label(acct: Account, names: dict[str, str]) -> str:
         parts.append(f"latest: {acct.sessions[0].title[:40]}")
     if acct.signed_in:
         parts.append("SIGNED IN NOW")
+    if acct.leftover:
+        parts.append("LEFTOVER FOLDER - Claude never shows these")
     return "  |  ".join(parts)
+
+
+LEFTOVER_WARNING = ("is a leftover folder the Claude app made while switching accounts. The app never reads it, "
+                    "so anything put there will not appear in any sidebar. Pick the account whose label does not "
+                    "say LEFTOVER (sign in to it once and start a Code session if it is not listed).")
 
 
 # ------------------------------------------------------------------ progress
@@ -1652,8 +1704,12 @@ def resolve_account(accounts: list[Account], names: dict[str, str], ref: str) ->
 
 def resolve_accounts(accounts: list[Account], names: dict[str, str], ref: str) -> list[Account]:
     if ref.strip().lower() == "all":
-        return list(accounts)
-    return [resolve_account(accounts, names, r) for r in ref.split(",") if r.strip()]
+        return [a for a in accounts if not a.leftover]
+    picked = [resolve_account(accounts, names, r) for r in ref.split(",") if r.strip()]
+    for a in picked:
+        if a.leftover:
+            print(f"WARNING: {short_name(a, names)} ({a.key}) {LEFTOVER_WARNING}", file=sys.stderr)
+    return picked
 
 
 def pick_sessions(pool: list[Session], what: str) -> list[Session]:
@@ -2088,10 +2144,12 @@ def run_gui(args, smoke: bool = False) -> int:
                 msg += f"\n{len(replacing)} already exist in the target and will be replaced (the old versions are backed up)."
             if newer:
                 msg += f"\n\nWARNING: {len(newer)} of them are NEWER in the target account than in the source."
+            if dst.leftover:
+                msg += f"\n\nWARNING: {short_name(dst, self.names)} {LEFTOVER_WARNING}"
             if dst.signed_in:
                 msg += ("\n\nClaude is signed in to the target account right now. Quit Claude completely before copying "
                         "(tray icon > Quit), otherwise it will not show the new sessions and may overwrite them.")
-            if not messagebox.askokcancel("Confirm copy", msg, parent=self, icon="warning" if (newer or dst.signed_in) else "question"):
+            if not messagebox.askokcancel("Confirm copy", msg, parent=self, icon="warning" if (newer or dst.signed_in or dst.leftover) else "question"):
                 return
             try:
                 n = copy_sessions(picked, src, dst, use_target_connectors=self.connectors.get(), log=self.log)
@@ -2474,10 +2532,14 @@ def run_gui(args, smoke: bool = False) -> int:
                 names = ", ".join(short_name(a, self.app.names) for a in targets)
                 msg = f"Import {len(ids)} conversation(s) into: {names}\n\nAnything replaced is backed up and can be undone."
                 live = [a for a in targets if a.signed_in]
+                for a in targets:
+                    if a.leftover:
+                        msg += f"\n\nWARNING: {short_name(a, self.app.names)} {LEFTOVER_WARNING}"
                 if live:
                     msg += ("\n\nClaude is signed in to one of these accounts right now. Quit Claude completely first "
                             "(tray icon > Quit), otherwise it will not show the imported conversations and may overwrite them.")
-                if not messagebox.askokcancel("Confirm import", msg, parent=self, icon="warning" if live else "question"):
+                if not messagebox.askokcancel("Confirm import", msg, parent=self,
+                                              icon="warning" if live or any(a.leftover for a in targets) else "question"):
                     return
             app, bundle = self.app, self.bundle
             memory, connectors, projects_dirs = self.memory.get(), app.connectors.get(), app.projects_dirs
