@@ -1,0 +1,2660 @@
+#!/usr/bin/env python3
+"""Claude Handoff - move Claude desktop app (Code tab) conversations between accounts and PCs.
+
+How the desktop app stores a Code-tab conversation:
+
+  1. The transcript (every message and tool call) is written by Claude Code to
+        ~/.claude/projects/<project-folder>/<cliSessionId>.jsonl
+     with sub-agent logs and large tool outputs in a folder of the same name.
+     This belongs to your OS user, so every Claude account on this PC shares it.
+
+  2. The sidebar entry (title, folder, model, which transcript to resume) is a
+     small JSON record kept per account:
+        <app data>/claude-code-sessions/<account-id>/<org-id>/local_<id>.json
+
+Claude Handoff can
+  * copy sidebar records between accounts on this PC, and
+  * export conversations to a zip and import that zip on another PC, rewriting
+    folder paths so the conversation opens against the folder you choose there.
+
+It never touches sign-in tokens or credentials. Everything it changes is
+journaled, so the last operation can be undone.
+
+Run with no arguments for the GUI, or see --help for the command line.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import faulthandler
+import hashlib
+import json
+import os
+import platform
+import queue
+import re
+import shutil
+import sys
+import threading
+import time
+import traceback
+import uuid
+import zipfile
+import zlib  # noqa: F401
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# Everything the program can need later is loaded here, at start. The single-file exe unpacks
+# its libraries to a temporary folder; loading them late would fail if that folder is cleaned
+# up (by Windows or a clean-up tool) during a long job.
+try:
+    import ctypes
+    from ctypes import wintypes
+except (ImportError, ValueError):  # not Windows
+    ctypes = wintypes = None
+
+__version__ = "2.3"
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+SESSION_ID_RE = re.compile(r"^local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+CWD_RE = re.compile(rb'"cwd":("(?:[^"\\]|\\.)*")')
+TS_RE = re.compile(rb'"timestamp":"(\d{4}-\d\d-\d\dT[0-9:.]+Z)"')
+SESSIONS_DIRNAME = "claude-code-sessions"
+APP_NAME = "Claude Handoff"
+OLD_STATE_DIR = Path.home() / ".claudely"  # the settings folder under this tool's first name, "Claudely"
+NEW_STATE_DIR = Path.home() / ".claude-handoff"
+
+
+def _state_dir() -> Path:
+    override = os.environ.get("CLAUDE_HANDOFF_HOME") or os.environ.get("CLAUDELY_HOME")
+    if override:
+        return Path(override)
+    return OLD_STATE_DIR if OLD_STATE_DIR.is_dir() and not NEW_STATE_DIR.exists() else NEW_STATE_DIR
+
+
+STATE_DIR = _state_dir()
+
+BUNDLE_FORMAT, BUNDLE_VERSION, MANIFEST_NAME = "claudely-export", 1, "claudely-export.json"
+MAX_BUNDLE_BYTES = 1024 ** 4  # sanity limit only; files are streamed, so size is bounded by disk space
+LONG_PREFIX = "\\\\?\\"
+
+
+def long_path(path) -> Path:
+    """The form of a Windows path that is not limited to 260 characters.
+
+    Transcript folders are named after the whole project path, so files inside them
+    regularly pass that limit, and most PCs do not have long paths switched on."""
+    s = str(path)
+    if sys.platform != "win32" or s.startswith(LONG_PREFIX):
+        return Path(s)
+    s = os.path.abspath(s)
+    if s.startswith("\\\\"):
+        return Path(LONG_PREFIX + "UNC" + s[1:])
+    return Path(LONG_PREFIX + s)
+
+
+def plain(path) -> str:
+    """A path as people expect to read it."""
+    s = str(path)
+    if s.startswith(LONG_PREFIX + "UNC\\"):
+        return "\\" + s[7:]
+    return s[4:] if s.startswith(LONG_PREFIX) else s
+
+# Fields that tie a record to the account it was created in.
+REMOTE_CONTROL_KEYS = ("bridgeSessionIds", "remoteControlUserEnabled")
+CONNECTOR_KEYS = ("remoteMcpServersConfig", "enabledMcpTools", "connectorKeyHolders")
+LINEAGE_KEYS = ("forkedFromSessionId", "spawnedFrom")
+
+POLICIES = {
+    "newest": "Keep whichever is newer (recommended)",
+    "skip": "Never replace anything already on this PC",
+    "replace": "Always replace with the version in the zip",
+    "copy": "Keep both: import as a separate copy",
+}
+
+
+# ----------------------------------------------------------------- discovery
+
+def candidate_data_roots() -> list[Path]:
+    """Every place the desktop app is known to keep its data folder."""
+    home = Path.home()
+    out: list[Path] = []
+    local, roaming = os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA")
+    if local:
+        base = Path(local)
+        out += sorted((base / "Claude-Data").glob("*"))                        # current Windows build
+        out += sorted(base.glob("Packages/Claude_*/LocalCache/Roaming/Claude"))  # older Store build
+        out += [base / "Claude", base / "Claude-3p"]
+        out += sorted((base / "Claude-3p").glob("*"))
+    if roaming:
+        out.append(Path(roaming) / "Claude")                                   # classic installer
+    out.append(home / "Library" / "Application Support" / "Claude")            # macOS
+    out.append(Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "Claude")  # Linux
+    return out
+
+
+def find_data_roots(extra: list[str] | None = None) -> list[Path]:
+    candidates = [Path(p) for p in extra] if extra else candidate_data_roots()
+    seen, roots = set(), []
+    for p in candidates:
+        try:
+            if (p / SESSIONS_DIRNAME).is_dir() and p.resolve() not in seen:
+                seen.add(p.resolve())
+                roots.append(p)
+        except OSError:
+            pass
+    return roots
+
+
+def default_projects_dir() -> Path:
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(base) if base else Path.home() / ".claude") / "projects"
+
+
+def find_projects_dirs(extra: list[str] | None = None) -> list[Path]:
+    """Folders holding transcripts. The first one is where imports are written."""
+    if extra:
+        return [Path(p) for p in extra]
+    dirs = [default_projects_dir()]
+    fallback = Path.home() / ".claude" / "projects"
+    if fallback not in dirs and fallback.is_dir():
+        dirs.append(fallback)
+    return dirs
+
+
+def index_transcripts(projects_dirs: list[Path]) -> dict[str, Path]:
+    """Map cliSessionId -> transcript file, whatever project folder it sits in."""
+    index: dict[str, Path] = {}
+    for root in projects_dirs:
+        root = long_path(root)
+        if root.is_dir():
+            for f in root.glob("*/*.jsonl"):
+                index.setdefault(f.stem, f)
+    return index
+
+
+def signed_in_account(root: Path) -> str | None:
+    """The account the app last signed in to. Reads that one id only."""
+    try:
+        text = (root / "config.json").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    m = re.search(r'"lastKnownAccountUuid"\s*:\s*"([0-9a-fA-F-]{36})"', text)
+    return m.group(1).lower() if m else None
+
+
+def open_session_ids() -> set[str]:
+    """Desktop sessions that have a Claude Code process attached right now."""
+    ids = set()
+    for f in (Path.home() / ".claude" / "sessions").glob("*.json"):
+        try:
+            host = json.loads(f.read_text(encoding="utf-8")).get("hostSessionId")
+        except (OSError, ValueError):
+            continue
+        if host:
+            ids.add(host)
+    return ids
+
+
+# --------------------------------------------------------------------- model
+
+def related_cli_ids(data: dict) -> list[str]:
+    """Every Claude Code transcript id a sidebar record refers to, primary first."""
+    ids = [data.get("cliSessionId"), data.get("lastAssistantCliSessionId")]
+    for key in ("givenUpCliSessionIds", "cliSessionIdsLeftSinceAnswer"):
+        if isinstance(data.get(key), list):
+            ids += data[key]
+    out: list[str] = []
+    for i in ids:
+        if isinstance(i, str) and UUID_RE.match(i) and i not in out:
+            out.append(i)
+    return out
+
+
+@dataclass
+class Session:
+    path: Path
+    data: dict
+    transcript: Path | None = None
+    extra_transcripts: list[Path] = field(default_factory=list)
+
+    @property
+    def session_id(self) -> str:
+        return self.data.get("sessionId") or self.path.stem
+
+    @property
+    def cli_id(self) -> str:
+        return self.data.get("cliSessionId") or ""
+
+    @property
+    def title(self) -> str:
+        t = self.data.get("title") or "(untitled)"
+        return t + "  [archived]" if self.data.get("isArchived") else t
+
+    @property
+    def cwd(self) -> str:
+        return self.data.get("cwd") or ""
+
+    @property
+    def stamp(self) -> int:
+        """How recent the sidebar record is (ms). Used to tell which copy is newer."""
+        return record_stamp(self.data)
+
+    @property
+    def activity(self) -> int:
+        """Last time anything happened in the conversation (ms)."""
+        t = self.stamp
+        if self.transcript:
+            try:
+                t = max(t, int(self.transcript.stat().st_mtime * 1000))
+            except OSError:
+                pass
+        return t
+
+    @property
+    def transcript_size(self) -> int:
+        try:
+            return self.transcript.stat().st_size if self.transcript else -1
+        except OSError:
+            return -1
+
+    @property
+    def all_transcripts(self) -> list[Path]:
+        return ([self.transcript] if self.transcript else []) + self.extra_transcripts
+
+
+def record_stamp(data: dict) -> int:
+    return max(int(data.get(k) or 0) for k in ("lastActivityAt", "lastTurnEdgeAt", "createdAt"))
+
+
+@dataclass
+class Account:
+    root: Path
+    account_id: str
+    org_id: str
+    path: Path
+    signed_in: bool = False
+    multi_org: bool = False
+    sessions: list[Session] = field(default_factory=list)
+    unreadable: list[str] = field(default_factory=list)
+
+    @property
+    def key(self) -> str:
+        return f"{self.account_id}/{self.org_id}"
+
+    def find(self, session_id: str) -> Session | None:
+        return next((s for s in self.sessions if s.session_id == session_id), None)
+
+
+def scan(data_roots: list[Path], projects_dirs: list[Path]) -> list[Account]:
+    transcripts = index_transcripts(projects_dirs)
+    accounts: list[Account] = []
+    for root in data_roots:
+        active = signed_in_account(root)
+        for acct_dir in sorted((root / SESSIONS_DIRNAME).iterdir()):
+            if not (acct_dir.is_dir() and UUID_RE.match(acct_dir.name)):
+                continue
+            orgs = [d for d in sorted(acct_dir.iterdir()) if d.is_dir() and UUID_RE.match(d.name)]
+            for org_dir in orgs:
+                acct = Account(root, acct_dir.name, org_dir.name, org_dir,
+                               signed_in=(acct_dir.name.lower() == active), multi_org=len(orgs) > 1)
+                for f in org_dir.glob("local_*.json"):
+                    try:
+                        data = json.loads(f.read_bytes())
+                    except (OSError, ValueError):
+                        acct.unreadable.append(f.name)
+                        continue
+                    if not isinstance(data, dict):
+                        acct.unreadable.append(f.name)
+                        continue
+                    ids = related_cli_ids(data)
+                    primary = transcripts.get(data.get("cliSessionId") or "")
+                    extras = [transcripts[i] for i in ids if i in transcripts and transcripts[i] != primary]
+                    acct.sessions.append(Session(f, data, primary, extras))
+                acct.sessions.sort(key=lambda s: s.activity, reverse=True)
+                accounts.append(acct)
+    return accounts
+
+
+def status_in(target: Account, s: Session) -> str:
+    other = target.find(s.session_id)
+    if other is None:
+        return "Not in target"
+    if other.stamp == s.stamp:
+        return "Up to date"
+    return "Target is older" if other.stamp < s.stamp else "Target is NEWER"
+
+
+# ---------------------------------------------------------------- nicknames
+
+def load_names() -> dict[str, str]:
+    try:
+        return json.loads((STATE_DIR / "accounts.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_names(names: dict[str, str]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    (STATE_DIR / "accounts.json").write_text(json.dumps(names, indent=2), encoding="utf-8")
+
+
+def short_name(acct: Account, names: dict[str, str]) -> str:
+    if names.get(acct.key):
+        return names[acct.key]
+    return f"Account {acct.account_id[:8]}" + (f" / org {acct.org_id[:8]}" if acct.multi_org else "")
+
+
+def label(acct: Account, names: dict[str, str]) -> str:
+    parts = [short_name(acct, names), f"{len(acct.sessions)} session{'s' if len(acct.sessions) != 1 else ''}"]
+    if acct.sessions:
+        parts.append(f"latest: {acct.sessions[0].title[:40]}")
+    if acct.signed_in:
+        parts.append("SIGNED IN NOW")
+    return "  |  ".join(parts)
+
+
+# ------------------------------------------------------------------ progress
+
+class Cancelled(Exception):
+    """The user asked a long operation to stop."""
+
+
+class SourceUnreadable(Exception):
+    """A file being exported could not be read (locked, deleted, no permission)."""
+
+
+class Progress:
+    """Shared between a worker doing the job and whatever shows it to the user."""
+
+    def __init__(self):
+        self.phase, self.item, self.unit = "", "", "bytes"
+        self.total = self.done = 0
+        self.started = time.monotonic()
+        self._cancel = threading.Event()
+
+    def begin(self, phase: str, total: int = 0, unit: str = "bytes") -> None:
+        """Start a phase. total=0 means 'cannot be measured' (shown as a moving bar)."""
+        self.check()
+        self.phase, self.total, self.done, self.unit = phase, total, 0, unit
+        self.started = time.monotonic()
+
+    def advance(self, n: int = 1) -> None:
+        self.done += n
+        self.check()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def check(self) -> None:
+        if self._cancel.is_set():
+            raise Cancelled()
+
+
+CHUNK = 1 << 20
+BUSY_ERRORS = (5, 32, 33)  # access denied, sharing violation, lock violation
+
+
+def retry(fn, *args, attempts: int = 6):
+    """Call fn(*args), trying again when Windows says a file is briefly busy.
+
+    Antivirus, the search indexer and backup tools open files for a moment right
+    after they are written; a rename or delete in that moment fails for no lasting reason."""
+    for n in range(attempts):
+        try:
+            return fn(*args)
+        except OSError as exc:
+            busy = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in BUSY_ERRORS
+            if not busy or n == attempts - 1:
+                raise
+            time.sleep(0.15 * 2 ** n)
+
+
+def iter_chunks(source, limit: int | None = None):
+    """Yield a file's (or a bytes object's) content a megabyte at a time, at most limit bytes."""
+    if isinstance(source, (bytes, bytearray)):
+        view = memoryview(source)
+        for i in range(0, len(view), CHUNK):
+            yield view[i:i + CHUNK]
+        return
+    try:
+        fh = retry(open, source, "rb", attempts=4)
+        with fh:
+            left = limit
+            while left is None or left > 0:
+                chunk = fh.read(CHUNK if left is None else min(CHUNK, left))
+                if not chunk:
+                    return
+                if left is not None:
+                    left -= len(chunk)
+                yield chunk
+    except OSError as exc:
+        raise SourceUnreadable(str(exc)) from None
+
+
+def whole_lines(chunks):
+    """Regroup chunks so each ends at a line break, so that text edits never straddle two of them."""
+    parts: list[bytes] = []
+    for chunk in chunks:
+        cut = chunk.rfind(b"\n") + 1
+        if cut:
+            parts.append(chunk[:cut])
+            yield b"".join(parts)
+            parts = [chunk[cut:]] if cut < len(chunk) else []
+        else:
+            parts.append(chunk)
+    if parts:
+        yield b"".join(parts)
+
+
+def keep_awake(on: bool) -> None:
+    """Stop Windows going to sleep part way through a long job. Applies to the calling thread."""
+    if sys.platform == "win32" and ctypes is not None:
+        try:
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)
+        except Exception:
+            pass
+
+
+def memory_status() -> tuple[int, int, int]:
+    """(bytes this program is using, bytes of memory free, bytes installed); zeros if unknown."""
+    if sys.platform != "win32" or ctypes is None:
+        return 0, 0, 0
+    try:
+        class Global(ctypes.Structure):
+            _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD)] + [
+                (n, ctypes.c_ulonglong) for n in ("total", "avail", "page_total", "page_avail", "virt_total", "virt_avail", "ext")]
+
+        class Mine(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+                (n, ctypes.c_size_t) for n in ("peak", "working", "qpp", "qp", "qpnp", "qnp", "pagefile", "peak_pagefile")]
+
+        k = ctypes.windll.kernel32
+        g, m = Global(), Mine()
+        g.length, m.cb = ctypes.sizeof(Global), ctypes.sizeof(Mine)
+        k.GlobalMemoryStatusEx(ctypes.byref(g))
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Mine), wintypes.DWORD]
+        k.K32GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(m), m.cb)
+        return m.working, g.avail, g.total
+    except Exception:
+        return 0, 0, 0
+
+
+def fmt_duration(seconds: float) -> str:
+    seconds = int(max(0, seconds))
+    h, rest = divmod(seconds, 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def volume_info(path: Path) -> tuple[str, int]:
+    """(file system name, free bytes) for the drive a path is on; ('', -1) if unknown."""
+    fs, free = "", -1
+    try:
+        free = shutil.disk_usage(path if path.is_dir() else path.parent).free
+    except OSError:
+        pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(64)
+            if ctypes.windll.kernel32.GetVolumeInformationW(str(Path(path.anchor)), None, 0, None, None, None, buf, 64):
+                fs = buf.value
+        except Exception:
+            pass
+    return fs, free
+
+
+def is_removable(path: Path) -> bool:
+    """True for USB sticks and similar drives that should be ejected before unplugging."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetDriveTypeW(str(Path(path.anchor))) == 2
+    except Exception:
+        return False
+
+
+def explain_error(exc: BaseException) -> str:
+    """Turn the errors people actually hit into something they can act on."""
+    code, win = getattr(exc, "errno", None), getattr(exc, "winerror", None)
+    if isinstance(exc, MemoryError):
+        return "This PC ran out of memory. Close other programs and try again, or export fewer conversations at a time."
+    if code == 28 or win in (39, 112):
+        return "The destination drive is full. Free up space or choose another drive, then try again."
+    if code == 27 or win == 223:
+        return ("The file grew past what this drive's file system allows. FAT32 drives cannot hold a file over "
+                "4 GB: reformat the drive as exFAT, or export fewer conversations at a time.")
+    if isinstance(exc, PermissionError):
+        return f"Windows denied access: {exc}. Close any program using the file or pick another location."
+    if isinstance(exc, OSError) and (code in (5, 19, 2) or win in (21, 1167, 55)):
+        return f"The drive stopped responding or was removed ({exc})."
+    return str(exc) or exc.__class__.__name__
+
+
+# ------------------------------------------------------------------- journal
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def file_sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class Journal:
+    """Writes files safely and remembers enough to undo the whole operation."""
+
+    def __init__(self, what: str, dry_run: bool = False):
+        self.what, self.dry_run = what, dry_run
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        base, n = STATE_DIR / "backups", 2
+        self.dir = base / stamp
+        while self.dir.exists():
+            self.dir = base / f"{stamp}-{n}"
+            n += 1
+        self.entries: list[dict] = []
+        self.dirs: list[str] = []
+        self._log = None
+
+    def _record(self, item: dict) -> None:
+        """Note a change on disk before it is made, so that a job cut short by a crash or
+        a power cut can still be undone (see recover_journals)."""
+        if self._log is None:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            Journal.active.add(self.dir)
+            self._log = open(self.dir / "journal.jsonl", "a", encoding="utf-8")
+            self._log.write(json.dumps({"what": self.what}) + "\n")
+        self._log.write(json.dumps(item) + "\n")
+        self._log.flush()
+
+    def mkdir(self, folder: Path) -> bool:
+        """Create a folder (and parents). Returns True if it did not exist."""
+        missing, p = [], folder
+        while not p.exists() and p != p.parent:
+            missing.append(p)
+            p = p.parent
+        if missing and not self.dry_run:
+            for m in missing:
+                self._record({"dir": str(m)})
+            folder.mkdir(parents=True, exist_ok=True)
+            self.dirs += [str(m) for m in missing]
+        return bool(missing)
+
+    def write(self, dest: Path, payload: bytes, title: str) -> str:
+        """Write payload to dest. Returns 'add', 'replace' or 'same'."""
+        return self.put(dest, lambda: iter_chunks(payload), title)
+
+    def put(self, dest: Path, source, title: str) -> str:
+        """Write the chunks that source() yields to dest. Returns 'add', 'replace' or 'same'.
+
+        The content goes to a temporary file first and is checked there, so dest is only
+        ever replaced by a complete, verified file. source() is called a second time when
+        the content has to be read twice; nothing is held in memory beyond one chunk."""
+        exists = dest.exists()
+        if exists or self.dry_run:
+            digest = hashlib.sha256()
+            for chunk in source():
+                digest.update(chunk)
+            if exists and file_sha(dest) == digest.hexdigest():
+                return "same"
+            if self.dry_run:
+                return "replace" if exists else "add"
+        self.mkdir(dest.parent)
+        tmp, backup = dest.with_name(dest.name + TMP_SUFFIX), None
+        try:
+            digest = hashlib.sha256()
+            with open(tmp, "wb") as fh:
+                for chunk in source():
+                    fh.write(chunk)
+                    digest.update(chunk)
+            if file_sha(tmp) != digest.hexdigest():
+                raise OSError(f"{plain(dest)} did not verify after writing. The disk may be failing.")
+            if exists:
+                self.dir.mkdir(parents=True, exist_ok=True)
+                backup = f"{len(self.entries):05d}_{dest.name}"
+                shutil.copy2(dest, self.dir / backup)
+            entry = {"dest": str(dest), "backup": backup, "title": title, "sha256": digest.hexdigest()}
+            self._record({"entry": entry})
+            retry(os.replace, tmp, dest)
+        finally:
+            if tmp.exists():
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+        self.entries.append(entry)
+        return "replace" if exists else "add"
+
+    def commit(self, log=print) -> None:
+        if self._log is not None:
+            self._log.close()
+            self._log = None
+        Journal.active.discard(self.dir)
+        if self.dry_run or not (self.entries or self.dirs):
+            return
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "manifest.json").write_text(json.dumps(
+            {"created": self.dir.name, "what": self.what, "undone": False,
+             "entries": self.entries, "dirs": self.dirs}, indent=1), encoding="utf-8")
+        with contextlib.suppress(OSError):
+            (self.dir / "journal.jsonl").unlink()
+        log(f"Undo information saved in {self.dir}")
+
+
+TMP_SUFFIX = ".claudely-tmp"
+Journal.active = set()  # journals of jobs running in this process
+
+
+def recover_journals() -> list[str]:
+    """Turn the notes left by a job that never finished into a normal undo record.
+    Returns a description of each job recovered."""
+    found = []
+    for notes in sorted((STATE_DIR / "backups").glob("*/journal.jsonl")):
+        folder = notes.parent
+        if folder in Journal.active or (folder / "manifest.json").exists():
+            continue
+        what, entries, dirs = "", [], []
+        try:
+            for line in notes.read_text(encoding="utf-8").splitlines():
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue  # the line being written when the program died
+                what = item.get("what", what)
+                if "entry" in item:
+                    entries.append(item["entry"])
+                if "dir" in item:
+                    dirs.append(item["dir"])
+            if entries or dirs:
+                (folder / "manifest.json").write_text(json.dumps(
+                    {"created": folder.name, "what": f"interrupted {what or 'job'}", "undone": False,
+                     "entries": entries, "dirs": dirs}, indent=1), encoding="utf-8")
+                found.append(f"{what or 'job'} ({len(entries)} file(s) written before it stopped)")
+            notes.unlink()
+        except OSError:
+            continue
+    return found
+
+
+def pending_undo() -> tuple[Path, dict] | None:
+    recover_journals()
+    for mf in sorted((STATE_DIR / "backups").glob("*/manifest.json"), reverse=True):
+        try:
+            info = json.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not info.get("undone"):
+            return mf, info
+    return None
+
+
+def undo_last(log=print, progress: Progress | None = None) -> bool:
+    progress = progress or Progress()
+    found = pending_undo()
+    if not found:
+        log("Nothing to undo.")
+        return False
+    mf, info = found
+    removed = restored = 0
+    kept: list[str] = []
+    progress.begin("Undoing", len(info["entries"]), unit="files")
+    for e in reversed(info["entries"]):
+        progress.done += 1  # an undo is never left half done, so it does not honour Cancel
+        progress.item = e.get("title") or ""
+        dest = Path(e["dest"])
+        try:
+            if dest.exists() and file_sha(dest) != e["sha256"]:
+                kept.append(f"{e['title']} ({dest.name}) - it has changed since, so it was not touched.")
+            elif e["backup"]:
+                retry(shutil.copy2, mf.parent / e["backup"], dest)
+                restored += 1
+            elif dest.exists():
+                retry(dest.unlink)
+                removed += 1
+        except OSError as exc:  # one stubborn file must not stop the rest being put back
+            kept.append(f"{e['title']} ({dest.name}) - could not be undone: {exc}")
+    for d in sorted(info.get("dirs", []), key=len, reverse=True):
+        try:
+            Path(d).rmdir()  # only succeeds if still empty
+        except OSError:
+            pass
+    info["undone"] = True
+    mf.write_text(json.dumps(info, indent=1), encoding="utf-8")
+    log(f"Undid {info.get('what') or 'the copy'} from {info['created']}: "
+        f"{removed} file(s) removed, {restored} put back as they were.")
+    for k in kept:
+        log(f"  LEFT ALONE  {k}")
+    return True
+
+
+# ---------------------------------------------------------- copy on this PC
+
+def prepare_record(data: dict, session_id: str, target: Account,
+                   use_target_connectors: bool = True) -> tuple[dict, list[str]]:
+    """Return the record as it should be written into the target account."""
+    data = json.loads(json.dumps(data))  # deep copy, keeps key order
+    notes: list[str] = []
+
+    if [k for k in REMOTE_CONTROL_KEYS if data.pop(k, None) is not None]:
+        notes.append("dropped the source account's remote-control link")
+
+    if use_target_connectors:
+        donors = [t for t in target.sessions
+                  if t.session_id != session_id and "remoteMcpServersConfig" in t.data]
+        if donors:
+            donor = max(donors, key=lambda t: t.stamp).data
+            for k in CONNECTOR_KEYS:
+                if k in donor:
+                    data[k] = donor[k]
+                else:
+                    data.pop(k, None)
+            notes.append("using the target account's connector list")
+        else:
+            notes.append("target has no session to borrow connectors from; kept the original list")
+
+    parent = data.get("forkedFromSessionId") or (data.get("spawnedFrom") or {}).get("sessionId")
+    if parent and not (target.path / f"{parent}.json").exists():
+        for k in LINEAGE_KEYS:
+            data.pop(k, None)
+        notes.append("parent session is not in the target; copied as a standalone session")
+    return data, notes
+
+
+def encode(data: dict) -> bytes:
+    # Same compact form the app writes.
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogatepass")
+
+
+def copy_sessions(sessions: list[Session], source: Account, target: Account, *,
+                  use_target_connectors: bool = True, dry_run: bool = False, log=print) -> int:
+    if source.path.resolve() == target.path.resolve():
+        raise ValueError("Source and target are the same account.")
+    journal = Journal(f"copy of {len(sessions)} conversation(s) between accounts", dry_run)
+    done = 0
+    try:
+        for s in sessions:
+            if s.transcript is None:
+                log(f"SKIP  {s.title} - its transcript file was not found, nothing to resume.")
+                continue
+            data, notes = prepare_record(s.data, s.session_id, target, use_target_connectors)
+            status = journal.write(target.path / s.path.name, encode(data), s.title)
+            verb = {"add": "ADD", "replace": "REPLACE", "same": "UNCHANGED"}[status]
+            log(f"{('WOULD ' + verb.lower()) if dry_run and status != 'same' else verb:13} {s.title}"
+                + "".join(f"\n                - {n}" for n in notes))
+            done += status != "same"
+    finally:
+        journal.commit(log)
+    log(f"{'Would copy' if dry_run else 'Copied'} {done} conversation(s).")
+    return done
+
+
+# -------------------------------------------------------------- path mapping
+
+def is_win_path(p: str) -> bool:
+    return bool(re.match(r"^[A-Za-z]:[\\/]", p)) or p.startswith("\\\\")
+
+
+def msys_form(p: str) -> str:
+    """C:\\Users\\me -> /c/Users/me (how Git Bash reports a Windows folder)."""
+    return "/" + p[0].lower() + p[2:].replace("\\", "/")
+
+
+def encode_project_dir(cwd: str) -> str:
+    """The folder name Claude Code uses under ~/.claude/projects for a working folder."""
+    name = "".join(c if (c.isascii() and c.isalnum()) else ("--" if ord(c) > 0xFFFF else "-") for c in cwd)
+    if len(name) > 200:
+        raise ValueError(f"the folder path is too long for Claude Code to index reliably ({len(name)} characters); "
+                         "choose a shorter folder")
+    return name
+
+
+class PathMap:
+    """Rewrites folder paths from the exporting PC to the importing PC."""
+
+    def __init__(self, pairs: dict[str, str]):
+        rules = []
+        for old, new in pairs.items():
+            old, new = old.rstrip("\\/") or old, new.rstrip("\\/") or new
+            rules.append((old, new, is_win_path(old)))
+            if is_win_path(old):
+                rules.append((msys_form(old), msys_form(new) if is_win_path(new) else new, True))
+        self.rules = sorted(rules, key=lambda r: len(r[0]), reverse=True)
+        self.identity = all(o == n for o, n, _ in self.rules)
+
+    def map(self, value: str) -> str:
+        for old, new, nocase in self.rules:
+            v, o = (value.lower(), old.lower()) if nocase else (value, old)
+            if v == o:
+                return new
+            if v.startswith(o) and value[len(old)] in "\\/":
+                sep = "\\" if is_win_path(new) else "/"
+                return new + value[len(old):].replace("\\", "/").replace("/", sep)
+        return value
+
+    def remap_obj(self, v):
+        if isinstance(v, str):
+            return self.map(v)
+        if isinstance(v, list):
+            return [self.remap_obj(x) for x in v]
+        if isinstance(v, dict):
+            return {k: self.remap_obj(x) for k, x in v.items()}
+        return v
+
+    def remap_transcript(self, raw: bytes) -> bytes:
+        """Rewrite every "cwd" value in a transcript; all other bytes stay untouched."""
+        if self.identity:
+            return raw
+
+        def sub(m: re.Match) -> bytes:
+            try:
+                old = json.loads(m.group(1))
+                new = self.map(old)
+                return m.group(0) if new == old else b'"cwd":' + json.dumps(new, ensure_ascii=False).encode("utf-8")
+            except (ValueError, UnicodeError):
+                return m.group(0)
+        return CWD_RE.sub(sub, raw)
+
+
+def suggest_folder(cwd: str, src_home: str | None) -> str:
+    """Best guess for where a folder from the exporting PC lives on this PC."""
+    native = is_win_path(cwd) if os.name == "nt" else cwd.startswith("/")
+    if native and Path(cwd).is_dir():
+        return str(Path(cwd))
+    internal = "scratch-workspaces" in cwd  # app-managed scratch folder, tied to the old account
+    parts = [p for p in re.split(r"[\\/]", cwd) if p]
+    if src_home and not internal:
+        home_parts = [p for p in re.split(r"[\\/]", src_home) if p]
+        same = [a.lower() for a in parts[:len(home_parts)]] == [b.lower() for b in home_parts]
+        if same and len(parts) > len(home_parts):
+            return str(Path.home().joinpath(*parts[len(home_parts):]))
+    if native and not internal and Path(Path(cwd).anchor).exists():
+        return str(Path(cwd))
+    return str(Path.home() / "Claude Handoff Imports" / (parts[-1] if parts else "project"))
+
+
+# -------------------------------------------------------------------- export
+
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+def safe_rel(rel: str) -> bool:
+    """True if a relative path from a zip is safe to create on any OS."""
+    if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel or len(rel) > 400:
+        return False
+    for part in rel.split("/"):
+        if part in ("", ".", "..") or part.endswith((" ", ".")) or re.search(r'[<>:"|?*\x00-\x1f]', part):
+            return False
+        if part.split(".")[0].upper() in WINDOWS_RESERVED:
+            return False
+    return True
+
+
+def last_ts(raw: bytes) -> str:
+    found = TS_RE.findall(raw[-(1 << 20):]) or TS_RE.findall(raw)
+    return max(found).decode() if found else ""
+
+
+def file_last_ts(path: Path, limit: int | None = None) -> str:
+    """The latest message time in a transcript (looking only at its first limit bytes, if given)."""
+    try:
+        with open(path, "rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            size = size if limit is None else min(size, limit)
+            fh.seek(max(0, size - CHUNK))
+            found = TS_RE.findall(fh.read(min(CHUNK, size)))
+            if not found and size > CHUNK:  # the last line alone is over a megabyte: scan it all, a piece at a time
+                fh.seek(0)
+                left, carry = size, b""
+                while left > 0:
+                    block = fh.read(min(CHUNK, left))
+                    if not block:
+                        break
+                    left -= len(block)
+                    found += TS_RE.findall(carry + block)
+                    carry = block[-64:]
+        return max(found).decode() if found else ""
+    except OSError:
+        return ""
+
+
+def stable_size(path: Path, whole_lines_only: bool = False) -> int:
+    """How many bytes of a file to export. Claude may be adding to a transcript at this very
+    moment, so nothing written after this call is read, and with whole_lines_only the cut is
+    made after the last complete line."""
+    size = path.stat().st_size
+    if not whole_lines_only:
+        return size
+    with open(path, "rb") as fh:
+        end = size
+        while end > 0:
+            start = max(0, end - CHUNK)
+            fh.seek(start)
+            pos = fh.read(end - start).rfind(b"\n")
+            if pos >= 0:
+                return start + pos + 1
+            end = start
+    return 0
+
+
+def transcript_cwd(path: Path, raw: bytes, record_cwd: str) -> str:
+    """The working folder a transcript is filed under."""
+    def matches(cwd: str) -> bool:
+        try:
+            return encode_project_dir(cwd) == path.parent.name
+        except ValueError:
+            return False
+    if matches(record_cwd):
+        return record_cwd
+    for m in set(CWD_RE.findall(raw[: 4 << 20])):
+        try:
+            cwd = json.loads(m)
+        except ValueError:
+            continue
+        if matches(cwd):
+            return cwd
+    return record_cwd
+
+
+def sidecar_files(transcript: Path) -> list[Path]:
+    root = transcript.with_suffix("")
+    return sorted(f for f in root.rglob("*") if f.is_file()) if root.is_dir() else []
+
+
+def estimate_size(sessions: list[Session], include_extras: bool, cache: dict | None = None) -> int:
+    """Bytes an export will read. Pass a dict as cache to avoid re-walking big folders."""
+    cache = {} if cache is None else cache
+    total = 0
+    for s in {s.session_id: s for s in sessions}.values():
+        for t in s.all_transcripts:
+            try:
+                total += t.stat().st_size + s.path.stat().st_size
+                if include_extras:
+                    if t not in cache:
+                        cache[t] = sum(f.stat().st_size for f in sidecar_files(t))
+                    total += cache[t]
+            except OSError:
+                pass
+    return total
+
+
+def export_bundle(sessions: list[Session], dest, *, include_extras: bool = True,
+                  include_memory: bool = True, log=print, progress: Progress | None = None) -> dict:
+    """Write the chosen conversations to a zip that another PC can import."""
+    progress = progress or Progress()
+    chosen: dict[str, Session] = {}
+    for s in sessions:
+        if s.transcript is None:
+            log(f"SKIP  {s.title} - its transcript file was not found.")
+        elif not SESSION_ID_RE.match(s.session_id):
+            log(f"SKIP  {s.title} - unexpected session id.")
+        elif s.session_id not in chosen or s.stamp > chosen[s.session_id].stamp:
+            chosen[s.session_id] = s
+    if not chosen:
+        raise ValueError("None of the chosen conversations can be exported.")
+    dest = Path(dest)
+    tmp = dest.with_name(dest.name + ".part")
+    files: dict[str, dict] = {}
+    out_sessions, memory, memory_seen = [], [], set()
+    progress.begin("Measuring what to export")
+    ordered = sorted(chosen.values(), key=lambda s: s.activity, reverse=True)
+    total = estimate_size(ordered, include_extras)
+    progress.begin(f"Writing {dest.name}", total)
+    skipped: list[str] = []
+    try:
+        with open(tmp, "wb") as disk, zipfile.ZipFile(disk, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            def add(name: str, source, limit: int | None = None) -> None:
+                """Stream bytes or a file into the zip, recording size and checksum."""
+                if isinstance(source, (bytes, bytearray)):
+                    expected = len(source)
+                elif limit is not None:
+                    expected = limit
+                else:
+                    try:
+                        expected = limit = stable_size(source)
+                    except OSError as exc:
+                        raise SourceUnreadable(str(exc)) from None
+                digest, size = hashlib.sha256(), 0
+                chunks = iter_chunks(source, limit)
+                first = next(chunks, b"")  # fail on an unreadable file before the zip entry is opened
+                with zf.open(name, "w", force_zip64=expected >= (1 << 30)) as out:
+                    while first:
+                        out.write(first)
+                        digest.update(first)
+                        size += len(first)
+                        progress.advance(len(first))
+                        first = next(chunks, b"")
+                files[name] = {"sha256": digest.hexdigest(), "size": size}
+
+            def add_optional(name: str, f: Path, what: str) -> bool:
+                try:
+                    add(name, f)
+                    return True
+                except (SourceUnreadable, FileNotFoundError) as exc:
+                    files.pop(name, None)
+                    log(f"  left out {what} (could not be read: {exc})")
+                    return False
+
+            def export_one(s: Session) -> dict:
+                base = f"sessions/{s.session_id}"
+                add(f"{base}/record.json", encode(s.data))
+                transcripts = []
+                for i, t in enumerate(s.all_transcripts):
+                    try:
+                        limit = stable_size(t, whole_lines_only=True)  # never ship a half-written last line
+                        with open(t, "rb") as fh:
+                            head = fh.read(min(limit, 4 << 20))
+                    except OSError as exc:
+                        raise SourceUnreadable(str(exc)) from None
+                    cwd = transcript_cwd(t, head, s.cwd)
+                    add(f"{base}/{t.stem}.jsonl", t, limit)
+                    side = []
+                    if include_extras:
+                        root = t.with_suffix("")
+                        for f in sidecar_files(t):
+                            rel = f.relative_to(root).as_posix()
+                            if not safe_rel(rel):
+                                log(f"  left out {rel} (file name cannot be used on every OS)")
+                            elif add_optional(f"{base}/{t.stem}/{rel}", f, rel):
+                                side.append(rel)
+                    transcripts.append({"cliId": t.stem, "cwd": cwd, "primary": i == 0, "file": f"{base}/{t.stem}.jsonl",
+                                        "lastTimestamp": file_last_ts(t, limit), "sidecar": side})
+                    mem_dir = t.parent / "memory"
+                    if include_memory and cwd not in memory_seen and mem_dir.is_dir():
+                        memory_seen.add(cwd)
+                        rels = []
+                        for f in sorted(x for x in mem_dir.rglob("*") if x.is_file()):
+                            rel = f.relative_to(mem_dir).as_posix()
+                            if safe_rel(rel) and add_optional(f"memory/{len(memory)}/{rel}", f, f"memory note {rel}"):
+                                rels.append(rel)
+                        if rels:
+                            memory.append({"cwd": cwd, "prefix": f"memory/{len(memory)}", "files": rels})
+                return {"sessionId": s.session_id, "title": s.title, "cwd": s.cwd, "activity": s.activity,
+                        "stamp": s.stamp, "turns": s.data.get("completedTurns"), "model": s.data.get("model"),
+                        "record": f"{base}/record.json", "transcripts": transcripts}
+
+            for n, s in enumerate(ordered, 1):
+                progress.item = f"Conversation {n} of {len(ordered)}: {s.title}"
+                try:
+                    out_sessions.append(export_one(s))
+                except SourceUnreadable as exc:  # one unreadable conversation must not sink the rest
+                    skipped.append(s.title)
+                    log(f"FAILED    {s.title} - its transcript could not be read ({exc})")
+                    continue
+                log(f"EXPORTED  {s.title}")
+            if not out_sessions:
+                raise ValueError("None of the chosen conversations could be read.")
+            progress.begin("Finishing: writing the index and making sure everything is on the drive")
+            progress.item = "This can take a while on a USB stick. Do not remove the drive yet."
+            manifest = {"format": BUNDLE_FORMAT, "version": BUNDLE_VERSION, "claudely": __version__,
+                        "created": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                        "platform": sys.platform, "home": str(Path.home()),
+                        "sessions": out_sessions, "memory": memory, "files": files}
+            zf.writestr(MANIFEST_NAME, json.dumps(manifest, indent=1))
+            zf.close()
+            disk.flush()
+            os.fsync(disk.fileno())  # the data is on the drive itself, not just queued by Windows
+        try:
+            Bundle(tmp).close()  # the finished file must open as a valid export before it gets its name
+        except ValueError as exc:
+            raise OSError(f"The zip did not read back correctly after writing ({exc}). The drive may be faulty.") from None
+        retry(os.replace, tmp, dest)
+    finally:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+    size = dest.stat().st_size
+    log(f"Saved {len(out_sessions)} conversation(s) to {dest} ({fmt_size(size)}).")
+    return {"sessions": len(out_sessions), "size": size, "path": dest, "skipped": skipped}
+
+
+# -------------------------------------------------------------------- import
+
+class Bundle:
+    """A Claude Handoff export zip, checked before anything is read from it."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        try:
+            self.zf = zipfile.ZipFile(self.path)
+            manifest = json.loads(self.zf.read(MANIFEST_NAME))
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise ValueError(f"{self.path.name} is not a readable zip file ({exc}).") from None
+        except (KeyError, ValueError):
+            raise ValueError(f"{self.path.name} is not a Claude Handoff export.") from None
+        if not isinstance(manifest, dict) or manifest.get("format") != BUNDLE_FORMAT:
+            raise ValueError(f"{self.path.name} is not a Claude Handoff export.")
+        if int(manifest.get("version", 0)) > BUNDLE_VERSION:
+            raise ValueError("This export was made by a newer Claude Handoff. Update Claude Handoff on this PC first.")
+        self.manifest = manifest
+        self.files: dict = manifest.get("files") or {}
+        self.sessions: list[dict] = manifest.get("sessions") or []
+        self.memory: list[dict] = manifest.get("memory") or []
+        try:
+            self._validate()
+        except (KeyError, TypeError, AttributeError):
+            self.zf.close()
+            raise ValueError(f"{self.path.name} has a damaged or altered manifest.") from None
+        except ValueError:
+            self.zf.close()
+            raise
+
+    def _validate(self) -> None:
+        infos = {i.filename: i for i in self.zf.infolist()}
+        if sum(i.file_size for i in infos.values()) > MAX_BUNDLE_BYTES:
+            raise ValueError("The zip is larger than Claude Handoff will unpack.")
+
+        def need(name: str) -> None:
+            if not safe_rel(name) or name not in self.files:
+                raise ValueError(f"The zip lists a file it should not: {name!r}")
+            if name not in infos or infos[name].file_size != self.files[name]["size"]:
+                raise ValueError(f"The zip is missing or has altered {name!r}")
+
+        for s in self.sessions:
+            if not SESSION_ID_RE.match(s["sessionId"]):
+                raise ValueError("The zip contains an invalid session id.")
+            need(s["record"])
+            if sum(1 for t in s["transcripts"] if t.get("primary")) != 1:
+                raise ValueError(f"'{s.get('title')}' has no main transcript in the zip.")
+            for t in s["transcripts"]:
+                if not UUID_RE.match(t["cliId"]) or not isinstance(t["cwd"], str):
+                    raise ValueError("The zip contains an invalid transcript entry.")
+                need(t["file"])
+                for rel in t["sidecar"]:
+                    need(f"sessions/{s['sessionId']}/{t['cliId']}/{rel}")
+        for m in self.memory:
+            for rel in m["files"]:
+                need(f"{m['prefix']}/{rel}")
+
+    progress: Progress | None = None  # set while an import is running
+
+    def stream(self, name: str, counted: bool = True):
+        """Yield a file from the zip a megabyte at a time. The checksum is verified at the
+        end, so a damaged file raises before whoever is reading it sees it as complete."""
+        digest = hashlib.sha256()
+        try:
+            with self.zf.open(name) as fh:
+                while True:
+                    chunk = fh.read(CHUNK)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    if counted and self.progress:
+                        self.progress.advance(len(chunk))
+                    yield chunk
+        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+            raise ValueError(f"{name} in the zip is damaged ({exc}).") from None
+        if digest.hexdigest() != self.files[name]["sha256"]:
+            raise ValueError(f"{name} in the zip is damaged (checksum mismatch).")
+
+    def read(self, name: str) -> bytes:
+        """A whole file from the zip, for the small ones (sidebar records, memory notes)."""
+        return b"".join(self.stream(name))
+
+    def source(self, name: str, transform=None):
+        """A re-readable source for Journal.put. transform, if given, edits the content a
+        block of whole lines at a time. Progress counts the first read only."""
+        reads = []
+
+        def chunks():
+            reads.append(1)
+            raw = self.stream(name, counted=len(reads) == 1)
+            return raw if transform is None else (transform(block) for block in whole_lines(raw))
+        return chunks
+
+    def skip(self, name: str) -> None:
+        """Count a file that did not need to be read as done."""
+        if self.progress:
+            self.progress.advance(self.files[name]["size"])
+
+    def size_of(self, session_ids=None, include_memory: bool = True) -> int:
+        """Bytes an import of these conversations will work through."""
+        total = 0
+        for s in self.sessions:
+            if session_ids is None or s["sessionId"] in session_ids:
+                total += self.files[s["record"]]["size"]
+                for t in s["transcripts"]:
+                    total += self.files[t["file"]]["size"]
+                    total += sum(self.files[f"sessions/{s['sessionId']}/{t['cliId']}/{rel}"]["size"] for rel in t["sidecar"])
+        if include_memory:
+            total += sum(self.files[f"{m['prefix']}/{rel}"]["size"] for m in self.memory for rel in m["files"])
+        return total
+
+    def folders(self, session_ids=None) -> list[str]:
+        """Distinct working folders used by the given conversations."""
+        out: list[str] = []
+        for s in self.sessions:
+            if session_ids is None or s["sessionId"] in session_ids:
+                for cwd in [s["cwd"]] + [t["cwd"] for t in s["transcripts"]]:
+                    if cwd and cwd not in out:
+                        out.append(cwd)
+        return out
+
+    def local_status(self, s: dict, local: dict[str, Path]) -> str:
+        t = next(t for t in s["transcripts"] if t.get("primary"))
+        existing = local.get(t["cliId"])
+        if existing is None:
+            return "New on this PC"
+        mine, theirs = file_last_ts(existing), t.get("lastTimestamp") or ""
+        return "Same as this PC" if mine == theirs else ("Zip is newer" if theirs > mine else "This PC is NEWER")
+
+    def close(self) -> None:
+        self.zf.close()
+
+
+def replace_ids(v, ids: dict[str, str]):
+    if isinstance(v, str):
+        for old, new in ids.items():
+            if old in v:
+                v = v.replace(old, new)
+        return v
+    if isinstance(v, list):
+        return [replace_ids(x, ids) for x in v]
+    if isinstance(v, dict):
+        return {k: replace_ids(x, ids) for k, x in v.items()}
+    return v
+
+
+def keep_original_time(path: Path, iso: str | None) -> None:
+    """Date an imported transcript by its last message, so lists still sort by real activity."""
+    try:
+        when = dt.datetime.fromisoformat((iso or "").replace("Z", "+00:00")).timestamp()
+        os.utime(path, (when, when))
+    except (ValueError, OSError):
+        pass
+
+
+def merge_memory_index(existing: bytes, incoming: bytes) -> bytes:
+    """Add the index lines the local MEMORY.md does not already have."""
+    have = {line.strip() for line in existing.splitlines()}
+    extra = [line for line in incoming.splitlines() if line.strip() and line.strip() not in have]
+    if not extra:
+        return existing
+    return existing.rstrip(b"\r\n") + b"\n" + b"\n".join(extra) + b"\n"
+
+
+def import_bundle(bundle: Bundle, session_ids, targets: list[Account], folder_map: dict[str, str], *,
+                  projects_dirs: list[Path], policy: str = "newest", include_memory: bool = True,
+                  use_target_connectors: bool = True, dry_run: bool = False, log=print,
+                  progress: Progress | None = None) -> int:
+    """Bring conversations from a zip onto this PC. Returns how many were imported."""
+    if policy not in POLICIES:
+        raise ValueError(f"Unknown conflict policy {policy!r}.")
+    if not targets:
+        raise ValueError("Choose at least one account to import into.")
+    progress = progress or Progress()
+    projects = long_path(projects_dirs[0])
+    local = index_transcripts(projects_dirs)
+    pm = PathMap(folder_map)
+    would = "WOULD " if dry_run else ""
+    done, used_cwds = 0, set()
+    wanted = [s for s in bundle.sessions if session_ids is None or s["sessionId"] in session_ids]
+    total = bundle.size_of({s["sessionId"] for s in wanted}, include_memory)
+    if not dry_run:
+        _, free = volume_info(projects)
+        if 0 <= free < total + (64 << 20):
+            raise ValueError(f"Not enough free space on {plain(projects.anchor)} for this import: it can need up to "
+                             f"{fmt_size(total)} and {fmt_size(free)} is free. Free up space, or import fewer "
+                             "conversations at a time.")
+    journal = Journal(f"import of {bundle.path.name}", dry_run)
+    progress.begin(("Checking " if dry_run else "Importing ") + bundle.path.name, total)
+    bundle.progress = progress
+    try:
+        for n, sess in enumerate(wanted, 1):
+            title = sess.get("title") or "(untitled)"
+            progress.item = f"Conversation {n} of {len(wanted)}: {title}"
+            try:
+                notes = _import_one(bundle, sess, targets, pm, projects, local, journal, policy,
+                                    use_target_connectors)
+            except (ValueError, OSError) as exc:
+                log(f"FAILED    {title} - {exc}")
+                continue
+            used_cwds.update(t["cwd"] for t in sess["transcripts"])
+            done += 1
+            log(f"{would}IMPORT{'' if dry_run else 'ED'}  {title}" + "".join(f"\n            - {n}" for n in notes))
+        if include_memory:
+            progress.item = "Project memory"
+            for m in bundle.memory:
+                if m["cwd"] in used_cwds:
+                    _import_memory(bundle, m, pm, projects, journal, log)
+    except Cancelled:
+        log(f"Stopped after {done} conversation(s). Use Undo last change to remove what was imported so far.")
+        raise
+    finally:
+        bundle.progress = None
+        journal.commit(log)
+    log(f"{'Would import' if dry_run else 'Imported'} {done} conversation(s) into {len(targets)} account(s).")
+    return done
+
+
+def _import_one(bundle: Bundle, sess: dict, targets: list[Account], pm: PathMap, projects: Path,
+                local: dict[str, Path], journal: Journal, policy: str, use_target_connectors: bool) -> list[str]:
+    title = sess.get("title") or "(untitled)"
+    notes: list[str] = []
+    record = pm.remap_obj(json.loads(bundle.read(sess["record"])))
+    sid, ids = sess["sessionId"], {}
+    if policy == "copy":
+        ids = {t["cliId"]: str(uuid.uuid4()) for t in sess["transcripts"]}
+        sid = "local_" + str(uuid.uuid4())
+        record = replace_ids(record, ids)
+        record["sessionId"] = sid
+        record["title"] = (record.get("title") or "Untitled") + " (imported copy)"
+        for k in LINEAGE_KEYS:
+            record.pop(k, None)
+        notes.append("imported as a separate copy with new ids")
+
+    for cwd in bundle.folders({sess["sessionId"]}):
+        new = Path(pm.map(cwd))
+        encode_project_dir(str(new))  # fail early if the path cannot be indexed
+        if journal.mkdir(new):
+            notes.append(f"{'would create' if journal.dry_run else 'created'} empty folder {new} - put the project files there")
+
+    swaps = [(old.encode(), new.encode()) for old, new in ids.items()]
+
+    def transform(name: str):
+        """The edit to apply to a file of this name as it is copied out of the zip, if any."""
+        remap = name.endswith(".jsonl") and not pm.identity
+        swap = bool(swaps) and name.endswith((".jsonl", ".json"))
+        if not (remap or swap):
+            return None
+
+        def edit(raw: bytes) -> bytes:
+            if remap:
+                raw = pm.remap_transcript(raw)
+            if swap:
+                for old, new in swaps:
+                    raw = raw.replace(old, new)
+            return raw
+        return edit
+
+    for t in sess["transcripts"]:
+        cli = ids.get(t["cliId"], t["cliId"])
+        proj = projects / encode_project_dir(pm.map(t["cwd"]))
+        existing = None if ids else local.get(cli)
+        write, kept_why = True, ""
+        if existing is not None:
+            if policy == "skip":
+                write = False
+            elif policy == "newest":
+                mine, theirs = file_last_ts(existing), t.get("lastTimestamp") or ""
+                if not mine and not theirs:  # no timestamps to compare: the longer transcript is the later one
+                    write = bundle.files[t["file"]]["size"] > existing.stat().st_size
+                else:
+                    write = theirs > mine
+                kept_why = " (already up to date)" if theirs == mine else " (it is newer)"
+        if write:
+            status = journal.put(proj / f"{cli}.jsonl", bundle.source(t["file"], transform(".jsonl")), title)
+            if status != "same" and not journal.dry_run:
+                keep_original_time(proj / f"{cli}.jsonl", t.get("lastTimestamp"))
+            if t.get("primary"):
+                notes.append({"add": "transcript added", "replace": "transcript replaced (old one backed up)",
+                              "same": "transcript already identical"}[status])
+        else:
+            proj = existing.parent
+            bundle.skip(t["file"])
+            if t.get("primary"):
+                notes.append("kept this PC's transcript" + kept_why)
+        added = 0
+        for rel in t["sidecar"]:
+            dest, name = proj / cli / rel, f"sessions/{sess['sessionId']}/{t['cliId']}/{rel}"
+            if write or not dest.exists():
+                added += journal.put(dest, bundle.source(name, transform(rel)), title) != "same"
+            else:
+                bundle.skip(name)
+        if added:
+            notes.append(f"{added} sub-agent / tool-output file(s) {'to write' if journal.dry_run else 'written'}")
+
+    stamp = record_stamp(record)
+    for acct in targets:
+        existing = None if ids else acct.find(sid)
+        who = short_name(acct, load_names())
+        if existing and policy == "skip":
+            notes.append(f"{who}: already in the sidebar, left as is")
+            continue
+        if existing and policy == "newest" and existing.stamp >= stamp:
+            notes.append(f"{who}: sidebar entry here is " + ("newer" if existing.stamp > stamp else "already up to date")
+                         + ", left as is")
+            continue
+        data, extra = prepare_record(record, sid, acct, use_target_connectors)
+        status = journal.write(acct.path / f"{sid}.json", encode(data), title)
+        notes.append(f"{who}: sidebar entry " + {"add": "added", "replace": "replaced", "same": "already identical"}[status]
+                     + "".join(f"; {n}" for n in extra if not n.startswith("using the target")))
+    return notes
+
+
+def _import_memory(bundle: Bundle, m: dict, pm: PathMap, projects: Path, journal: Journal, log) -> None:
+    try:
+        mem_dir = projects / encode_project_dir(pm.map(m["cwd"])) / "memory"
+    except ValueError:
+        return
+    added = merged = kept = 0
+    for rel in m["files"]:
+        dest, data = mem_dir / rel, bundle.read(f"{m['prefix']}/{rel}")
+        if not dest.exists():
+            added += journal.write(dest, data, "project memory") == "add"
+        elif rel == "MEMORY.md":
+            merged += journal.write(dest, merge_memory_index(dest.read_bytes(), data), "project memory") == "replace"
+        elif file_sha(dest) != sha256(data):
+            kept += 1
+    if added or merged or kept:
+        log(f"  memory for {Path(pm.map(m['cwd'])).name}: {added} file(s) added, index "
+            f"{'merged' if merged else 'unchanged'}, {kept} existing file(s) kept as they are")
+
+
+# ------------------------------------------------------------------- helpers
+
+def fmt_time(ms: int) -> str:
+    return dt.datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M") if ms else ""
+
+
+def fmt_size(n: float) -> str:
+    if n < 0:
+        return "MISSING"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def log_to_file(msg: str) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(STATE_DIR / "claude-handoff.log", "a", encoding="utf-8") as fh:
+            fh.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  {msg}\n")
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- diagnostics
+# If Claude Handoff ever stops unexpectedly, these leave enough behind to say why.
+
+RUNNING = STATE_DIR / "running.json"
+_keep_open: list = []  # file handles that must stay open for the life of the program
+_job: dict = {}
+
+
+def adopt_old_settings() -> None:
+    """Once, move the settings folder kept under the tool's first name to the new name, so
+    nicknames, the log and undo records carry over. If it cannot be moved it stays in use."""
+    global STATE_DIR, RUNNING
+    if STATE_DIR != OLD_STATE_DIR:
+        return
+    try:
+        os.rename(OLD_STATE_DIR, NEW_STATE_DIR)
+    except OSError:
+        return
+    STATE_DIR, RUNNING = NEW_STATE_DIR, NEW_STATE_DIR / "running.json"
+    for old, new in (("claudely.log", "claude-handoff.log"), ("claudely.log.1", "claude-handoff.log.1")):
+        with contextlib.suppress(OSError):
+            os.rename(STATE_DIR / old, STATE_DIR / new)
+    log_to_file(f"Settings moved from {OLD_STATE_DIR} to {NEW_STATE_DIR} (the tool was renamed from Claudely).")
+
+
+def system_summary() -> str:
+    used, free, installed = memory_status()
+    kind = "exe" if getattr(sys, "frozen", False) else f"Python {platform.python_version()}"
+    mem = f", memory {fmt_size(free)} free of {fmt_size(installed)}" if installed else ""
+    return f"Claude Handoff {__version__} ({kind}) on {platform.platform()}{mem}"
+
+
+def log_exception(where: str, exc: BaseException) -> None:
+    log_to_file(f"ERROR in {where}: " + "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip())
+
+
+def setup_diagnostics() -> None:
+    """Record errors that nothing else catches, and hard crashes, in the log folder."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        log = STATE_DIR / "claude-handoff.log"
+        if log.exists() and log.stat().st_size > (2 << 20):  # keep the log from growing for ever
+            os.replace(log, log.with_name("claude-handoff.log.1"))
+        crash = open(STATE_DIR / "crash.log", "a", encoding="utf-8")
+        _keep_open.append(crash)
+        faulthandler.enable(file=crash, all_threads=True)
+    except Exception:
+        pass
+    previous = sys.excepthook
+
+    def on_error(kind, exc, tb) -> None:
+        if not issubclass(kind, KeyboardInterrupt):
+            log_exception("the program", exc)
+        previous(kind, exc, tb)
+
+    sys.excepthook = on_error
+    threading.excepthook = lambda a: log_exception(f"thread {a.thread.name if a.thread else '?'}", a.exc_value)
+    log_to_file(system_summary())
+
+
+def acquire_lock() -> bool:
+    """False if another Claude Handoff is already running for this user. Two at once could
+    write the same files and would share one undo record."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        fh = open(STATE_DIR / "claude-handoff.lock", "a+")
+    except OSError:
+        return True  # cannot tell; do not block the user over it
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return False
+    _keep_open.append(fh)
+    return True
+
+
+def job_started(what: str, leftovers: list | None = None) -> None:
+    """Leave a note on disk that a job is running. It is removed when the job ends, however
+    it ends; if the note is still there at the next start, the program died part way."""
+    _job.clear()
+    _job.update({"what": what, "started": f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}", "version": __version__,
+                 "leftovers": [str(p) for p in leftovers or []], "last": "", "seen": ""})
+    log_to_file(f"START  {what}")
+    job_heartbeat("starting")
+
+
+def job_heartbeat(state: str) -> None:
+    if not _job:
+        return
+    used, free, _ = memory_status()
+    _job["last"] = state + (f" | using {fmt_size(used)} of memory, {fmt_size(free)} free" if used else "")
+    _job["seen"] = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}"
+    try:
+        RUNNING.write_text(json.dumps(_job, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def job_ended(outcome: str = "finished") -> None:
+    if _job:
+        log_to_file(f"END    {_job['what']} - {outcome}")
+    _job.clear()
+    with contextlib.suppress(OSError):
+        RUNNING.unlink()
+
+
+@contextlib.contextmanager
+def job(what: str, leftovers: list | None = None):
+    """A long job run from the command line: stay awake, and leave the same notes as the GUI."""
+    job_started(what, leftovers)
+    keep_awake(True)
+    try:
+        yield
+    except BaseException as exc:
+        job_ended(f"stopped: {exc.__class__.__name__}: {exc}")
+        raise
+    else:
+        job_ended()
+    finally:
+        keep_awake(False)
+
+
+def after_a_crash(projects_dirs: list[Path]) -> str:
+    """If the last run died in the middle of a job, tidy up after it and describe what happened."""
+    if not RUNNING.exists():
+        return ""
+    try:
+        note = json.loads(RUNNING.read_text(encoding="utf-8"))
+        note = note if isinstance(note, dict) else {}
+    except (OSError, ValueError):
+        note = {}  # the note itself was cut short; still worth saying that something went wrong
+    with contextlib.suppress(OSError):
+        RUNNING.unlink()
+    lines = [f"Claude Handoff stopped unexpectedly last time, during: {note.get('what')}",
+             f"Started {note.get('started')}, last seen working {note.get('seen')}.",
+             f"Last known state: {note.get('last')}"]
+    for left in note.get("leftovers") or []:
+        try:
+            if Path(left).name.endswith(".part") and Path(left).is_file():
+                Path(left).unlink()
+                lines.append(f"Removed the unfinished file {left}")
+        except OSError:
+            pass
+    stray = 0
+    for root in projects_dirs:
+        try:
+            for f in long_path(root).rglob("*" + TMP_SUFFIX):
+                with contextlib.suppress(OSError):
+                    f.unlink()
+                    stray += 1
+        except OSError:
+            pass
+    if stray:
+        lines.append(f"Removed {stray} unfinished temporary file(s).")
+    for found in recover_journals():
+        lines.append(f"Undo last change can remove what was written by the {found}.")
+    log_to_file("PREVIOUS RUN ENDED UNEXPECTEDLY\n    " + "\n    ".join(lines))
+    return "\n".join(lines)
+
+
+def resolve_account(accounts: list[Account], names: dict[str, str], ref: str) -> Account:
+    ref_l = ref.strip().lower()
+    hits = [a for a in accounts
+            if (names.get(a.key) or "").lower() == ref_l
+            or a.account_id.lower().startswith(ref_l) or a.org_id.lower().startswith(ref_l)
+            or (ref_l == "current" and a.signed_in)]
+    if len(hits) != 1:
+        raise SystemExit(f"'{ref}' matches {len(hits)} accounts; use a nickname, 'current', or the start of an "
+                         "account id (or org id when an account has several).")
+    return hits[0]
+
+
+def resolve_accounts(accounts: list[Account], names: dict[str, str], ref: str) -> list[Account]:
+    if ref.strip().lower() == "all":
+        return list(accounts)
+    return [resolve_account(accounts, names, r) for r in ref.split(",") if r.strip()]
+
+
+def pick_sessions(pool: list[Session], what: str) -> list[Session]:
+    pool = sorted(pool, key=lambda s: s.activity, reverse=True)
+    if what == "latest":
+        return [s for s in pool if s.transcript][:1]
+    if what == "all":
+        return pool
+    wanted = {w.strip() for w in what.split(",")}
+    return [s for s in pool if s.session_id in wanted or s.cli_id in wanted]
+
+
+# ----------------------------------------------------------------------- CLI
+
+def print_bundle(bundle: Bundle, projects_dirs: list[Path]) -> None:
+    m, local = bundle.manifest, index_transcripts(projects_dirs)
+    print(f"{bundle.path.name}: {len(bundle.sessions)} conversation(s), exported {m.get('created')} "
+          f"on {m.get('platform')} (version {m.get('claudely')})")
+    for s in bundle.sessions:
+        print(f"  {fmt_time(s.get('activity') or 0)}  {s.get('title')}  [{bundle.local_status(s, local)}]  {s['sessionId']}")
+    print("Folders (original -> suggested on this PC):")
+    for cwd in bundle.folders():
+        new = suggest_folder(cwd, m.get("home"))
+        print(f"  {cwd}\n    -> {new}  ({'exists' if Path(new).is_dir() else 'will be created'})")
+
+
+def run_cli(args) -> int:
+    projects_dirs = find_projects_dirs(args.projects_dir)
+    writes = (args.undo or args.export or args.import_zip or args.copy) and not args.dry_run
+    if writes and not acquire_lock():
+        raise SystemExit("Claude Handoff is already running. Close its window (or wait for the other command) and try again.")
+    if args.undo:
+        with job("undo"):
+            undo_last()
+        return 0
+    if args.inspect:
+        print_bundle(Bundle(args.inspect), projects_dirs)
+        return 0
+    accounts, names = scan(find_data_roots(args.data_root), projects_dirs), load_names()
+
+    if args.export:
+        sources = resolve_accounts(accounts, names, args.source or "all")
+        picked = pick_sessions([s for a in sources for s in a.sessions], args.sessions or "all")
+        if not picked:
+            raise SystemExit("No matching conversation to export.")
+        with job(f"export to {args.export}", [args.export + ".part"]):
+            export_bundle(picked, args.export, include_extras=not args.no_extras, include_memory=not args.no_memory)
+        return 0
+
+    if args.import_zip:
+        if not args.target:
+            raise SystemExit("--import needs --to (an account, several separated by commas, or 'all').")
+        bundle = Bundle(args.import_zip)
+        targets = resolve_accounts(accounts, names, args.target)
+        ids = None if (args.sessions or "all") == "all" else {w.strip() for w in args.sessions.split(",")}
+        folder_map = {cwd: suggest_folder(cwd, bundle.manifest.get("home")) for cwd in bundle.folders(ids)}
+        for pair in args.map or []:
+            old, sep, new = pair.partition("=")
+            if not sep or old not in folder_map:
+                raise SystemExit(f"--map {pair!r}: use OLD=NEW where OLD is one of: " + "; ".join(folder_map))
+            folder_map[old] = new
+        with job(f"{'preview of ' if args.dry_run else ''}import of {args.import_zip}"):
+            import_bundle(bundle, ids, targets, folder_map, projects_dirs=projects_dirs, policy=args.on_conflict,
+                          include_memory=not args.no_memory, use_target_connectors=not args.keep_connectors,
+                          dry_run=args.dry_run)
+        return 0
+
+    if args.copy:
+        if not (args.source and args.target):
+            raise SystemExit("--copy needs --from and --to.")
+        src, dst = resolve_account(accounts, names, args.source), resolve_account(accounts, names, args.target)
+        if src.path == dst.path:
+            raise SystemExit("--from and --to are the same account.")
+        if args.copy == "all":
+            picked = [s for s in src.sessions if status_in(dst, s) in ("Not in target", "Target is older")]
+        else:
+            picked = pick_sessions(src.sessions, args.copy)
+        if not picked:
+            raise SystemExit("No matching session to copy.")
+        copy_sessions(picked, src, dst, use_target_connectors=not args.keep_connectors, dry_run=args.dry_run)
+        return 0
+
+    for a in accounts:
+        print(f"\n{label(a, names)}\n  id {a.key}\n  {a.path}")
+        for s in a.sessions:
+            print(f"    {fmt_time(s.activity)}  {fmt_size(s.transcript_size):>9}  {s.title}  [{Path(s.cwd).name}]  {s.session_id}")
+        for bad in a.unreadable:
+            print(f"    UNREADABLE  {bad}")
+    return 0
+
+
+# ----------------------------------------------------------------------- GUI
+
+def run_gui(args, smoke: bool = False) -> int:
+    import tkinter as tk
+    from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
+
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    if not smoke and not acquire_lock():
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showinfo("Claude Handoff", "Claude Handoff is already running.\n\nLook for its window on the taskbar. "
+                            "If a job is in progress there, wait for it to finish.")
+        root.destroy()
+        return 1
+    crash_note = after_a_crash(find_projects_dirs(args.projects_dir))
+
+    COLS = (("title", "Conversation", 340), ("project", "Project folder", 190), ("activity", "Last activity", 130),
+            ("turns", "Turns", 55), ("size", "Transcript", 90), ("status", "In target account", 140))
+
+    def make_tree(parent, cols, line, height=None, selectmode="extended"):
+        frame = ttk.Frame(parent)
+        tree = ttk.Treeview(frame, columns=[c[0] for c in cols], show="headings", selectmode=selectmode,
+                            **({"height": height} if height else {}))
+        for cid, text, width in cols:
+            tree.heading(cid, text=text)
+            tree.column(cid, width=int(width * line / 16), anchor="w", stretch=(cid == cols[0][0]))
+        bar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=bar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        return frame, tree
+
+    class App(tk.Tk):
+        def __init__(self):
+            super().__init__()
+            self.title(f"Claude Handoff {__version__} - move Claude Code desktop conversations between accounts and PCs")
+            self.names = load_names()
+            self.accounts: list[Account] = []
+            self.projects_dirs: list[Path] = []
+            self.rows: dict[str, Session] = {}
+            self.sort_col, self.sort_desc = "activity", True
+            self.line = line = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+            ttk.Style(self).configure("Treeview", rowheight=int(line * 1.7))
+            self.geometry(f"{line * 66}x{line * 42}")
+            self.minsize(line * 52, line * 30)
+            pad = {"padx": 8, "pady": 4}
+
+            top = ttk.Frame(self)
+            top.pack(fill="x", **pad)
+            top.columnconfigure(1, weight=1)
+            self.src_var, self.dst_var = tk.StringVar(), tk.StringVar()
+            ttk.Label(top, text="Copy from:").grid(row=0, column=0, sticky="w")
+            self.src_box = ttk.Combobox(top, textvariable=self.src_var, state="readonly")
+            self.src_box.grid(row=0, column=1, sticky="ew", padx=6, pady=2)
+            ttk.Label(top, text="Copy to:").grid(row=1, column=0, sticky="w")
+            self.dst_box = ttk.Combobox(top, textvariable=self.dst_var, state="readonly")
+            self.dst_box.grid(row=1, column=1, sticky="ew", padx=6, pady=2)
+            ttk.Button(top, text="Name this account...", command=lambda: self.rename(self.src_box)).grid(row=0, column=2, sticky="ew")
+            ttk.Button(top, text="Name this account...", command=lambda: self.rename(self.dst_box)).grid(row=1, column=2, sticky="ew")
+            ttk.Button(top, text="Swap", command=self.swap).grid(row=0, column=3, padx=(6, 0), sticky="ew")
+            ttk.Button(top, text="Rescan", command=self.rescan).grid(row=1, column=3, padx=(6, 0), sticky="ew")
+            for box in (self.src_box, self.dst_box):
+                box.bind("<<ComboboxSelected>>", lambda _e: self.fill())
+            ttk.Label(top, text="Search:").grid(row=2, column=0, sticky="w")
+            self.search = tk.StringVar()
+            ttk.Entry(top, textvariable=self.search).grid(row=2, column=1, sticky="ew", padx=6, pady=2)
+            self.search.trace_add("write", lambda *_: self.fill())
+            self.count = tk.StringVar()
+            ttk.Label(top, textvariable=self.count, foreground="#555555").grid(row=2, column=2, columnspan=2, sticky="w")
+
+            mid, self.tree = make_tree(self, COLS, line)
+            mid.pack(fill="both", expand=True, **pad)
+            for cid, _text, _w in COLS:
+                self.tree.heading(cid, command=lambda c=cid: self.sort_by(c))
+            self.tree.tag_configure("missing", foreground="#999999")
+            self.tree.tag_configure("todo", foreground="#0b5cad")
+            self.tree.bind("<<TreeviewSelect>>", lambda _e: self.show_detail())
+
+            self.detail = tk.StringVar()
+            detail = ttk.Label(self, textvariable=self.detail, foreground="#555555", justify="left")
+            detail.pack(fill="x", padx=10)
+            detail.bind("<Configure>", lambda e: detail.configure(wraplength=max(200, e.width - 4)))
+
+            row1 = ttk.Frame(self)
+            row1.pack(fill="x", **pad)
+            ttk.Label(row1, text="This PC:").pack(side="left")
+            ttk.Button(row1, text="Select latest", command=self.select_latest).pack(side="left", padx=(6, 0))
+            ttk.Button(row1, text="Select everything the target lacks", command=self.select_needed).pack(side="left", padx=6)
+            self.connectors = tk.BooleanVar(value=True)
+            ttk.Checkbutton(row1, text="Use the target account's connectors", variable=self.connectors).pack(side="left", padx=6)
+            self.copy_btn = ttk.Button(row1, text="Copy selected to target  >>", command=self.copy)
+            self.copy_btn.pack(side="right")
+
+            row2 = ttk.Frame(self)
+            row2.pack(fill="x", **pad)
+            ttk.Label(row2, text="Another PC:").pack(side="left")
+            ttk.Button(row2, text="Export to zip...", command=self.export).pack(side="left", padx=(6, 0))
+            ttk.Button(row2, text="Import from zip...", command=self.import_zip).pack(side="left", padx=6)
+            ttk.Button(row2, text="Undo last change", command=self.undo).pack(side="right")
+            ttk.Button(row2, text="Open backups", command=self.open_backups).pack(side="right", padx=6)
+            ttk.Button(row2, text="Open log folder", command=self.open_logs).pack(side="right")
+
+            self.log_box = tk.Text(self, height=8, wrap="word", state="disabled", relief="solid", borderwidth=1)
+            self.log_box.pack(fill="x", padx=8, pady=(2, 8))
+            self.task_running = False
+            self.progress_window = None
+            self.size_cache: dict = {}
+            self.protocol("WM_DELETE_WINDOW", self.on_close)
+            self.rescan(first=True)
+
+        # -- long operations
+        def on_close(self) -> None:
+            if self.task_running:
+                messagebox.showinfo("Claude Handoff", "An operation is still running.\n\nCancel it in the progress window, "
+                                    "or wait for it to finish, before closing Claude Handoff.", parent=self)
+                return
+            self.destroy()
+
+        def report_callback_exception(self, kind, exc, tb) -> None:
+            """An error in the window's own code: record it and say so, instead of failing silently."""
+            log_exception("the window", exc)
+            if not smoke and not getattr(self, "_reporting", False):
+                self._reporting = True
+                try:
+                    messagebox.showerror("Claude Handoff", f"Something went wrong:\n\n{explain_error(exc)}\n\n"
+                                         f"The details are in {STATE_DIR / 'claude-handoff.log'}", parent=self)
+                finally:
+                    self._reporting = False
+
+        def run_task(self, parent, title: str, work, on_done, can_cancel: bool = True, leftovers=None) -> None:
+            """Run work(progress, log) on a background thread behind a progress window,
+            then call on_done(outcome) here on the GUI thread. The window stays responsive."""
+            progress, messages, outcome = Progress(), queue.Queue(), {}
+
+            def target() -> None:
+                keep_awake(True)
+                try:
+                    outcome["value"] = work(progress, messages.put)
+                except Cancelled:
+                    outcome["cancelled"] = True
+                except BaseException as exc:  # reported to the user by on_done
+                    outcome["error"] = exc
+                    log_exception(title, exc)
+                finally:
+                    keep_awake(False)
+
+            self.task_running = True
+            job_started(title, leftovers)
+            self.progress_window = window = ProgressWindow(self, parent, title, progress, can_cancel)
+            worker = threading.Thread(target=target, name="worker", daemon=True)
+            worker.start()
+            beat = [time.monotonic()]
+
+            def finish() -> None:
+                self.task_running = False
+                self.progress_window = None
+                job_ended("cancelled" if outcome.get("cancelled") else
+                          f"failed: {outcome['error']!r}" if "error" in outcome else "finished")
+                try:
+                    window.finish()
+                except tk.TclError as exc:
+                    log_exception("closing the progress window", exc)
+                on_done(outcome)
+
+            def poll() -> None:
+                # Whatever goes wrong in here, keep polling: if this loop died the window
+                # would wait for ever on a job that had already ended.
+                try:
+                    while True:
+                        try:
+                            self.log(messages.get_nowait())
+                        except queue.Empty:
+                            break
+                    if worker.is_alive():
+                        window.refresh()
+                        if time.monotonic() - beat[0] >= 3:
+                            beat[0] = time.monotonic()
+                            unit = progress.unit
+                            amount = (f"{fmt_size(progress.done)} of {fmt_size(progress.total)}" if unit == "bytes"
+                                      else f"{progress.done} of {progress.total} {unit}")
+                            job_heartbeat(f"{progress.phase} | {progress.item} | {amount}")
+                except Exception as exc:
+                    log_exception("the progress display", exc)
+                if worker.is_alive():
+                    self.after(100, poll)
+                else:
+                    finish()
+            poll()
+
+        # -- data
+        def log(self, msg: str) -> None:
+            log_to_file(msg)
+            self.log_box.configure(state="normal")
+            self.log_box.insert("end", msg + "\n")
+            self.log_box.see("end")
+            self.log_box.configure(state="disabled")
+            self.update_idletasks()
+
+        def rescan(self, first: bool = False) -> None:
+            keep = (self.current(self.src_box), self.current(self.dst_box))
+            roots, self.projects_dirs = find_data_roots(args.data_root), find_projects_dirs(args.projects_dir)
+            self.accounts = scan(roots, self.projects_dirs)
+            if first:
+                for r in roots:
+                    self.log(f"Desktop app data:  {r / SESSIONS_DIRNAME}")
+                self.log(f"Transcripts:       {self.projects_dirs[0]}")
+                if not self.accounts:
+                    self.log("No Claude desktop accounts found. Sign in to the desktop app and start one Code session first.")
+                elif len(self.accounts) == 1:
+                    self.log("One account found. To copy between accounts, sign in to the other one in the desktop "
+                             "app, start one Code session there, then press Rescan. Export and Import work already.")
+                for a in self.accounts:
+                    for bad in a.unreadable:
+                        self.log(f"Could not read {bad} in {short_name(a, self.names)}; it is ignored.")
+            labels = [label(a, self.names) for a in self.accounts]
+            self.src_box["values"] = self.dst_box["values"] = labels
+            src = self.index_of(keep[0], default=self.default_source())
+            dst = self.index_of(keep[1], default=next((i for i in range(len(self.accounts)) if i != src), src))
+            if self.accounts:
+                self.src_box.current(src)
+                self.dst_box.current(dst)
+            self.fill()
+
+        def default_source(self) -> int:
+            # Prefer the signed-in account, falling back to whichever has conversations.
+            order = sorted(range(len(self.accounts)),
+                           key=lambda i: (not (self.accounts[i].signed_in and self.accounts[i].sessions),
+                                          -len(self.accounts[i].sessions)))
+            return order[0] if order else 0
+
+        def current(self, box) -> Account | None:
+            i = box.current()
+            return self.accounts[i] if 0 <= i < len(self.accounts) else None
+
+        def index_of(self, acct: Account | None, default: int) -> int:
+            if acct:
+                for i, a in enumerate(self.accounts):
+                    if a.key == acct.key and a.root == acct.root:
+                        return i
+            return default
+
+        def fill(self) -> None:
+            src, dst = self.current(self.src_box), self.current(self.dst_box)
+            self.tree.delete(*self.tree.get_children())
+            self.rows.clear()
+            same = src is None or dst is None or src.path == dst.path
+            self.copy_btn.configure(state="disabled" if same else "normal")
+            if src is None:
+                self.count.set("")
+                self.show_detail()
+                return
+            live = open_session_ids()
+            needle = self.search.get().strip().lower()
+            keyf = {"title": lambda s: s.title.lower(), "project": lambda s: Path(s.cwd).name.lower(),
+                    "activity": lambda s: s.activity, "turns": lambda s: int(s.data.get("completedTurns") or 0),
+                    "size": lambda s: s.transcript_size,
+                    "status": lambda s: "" if same else status_in(dst, s)}[self.sort_col]
+            for s in sorted(src.sessions, key=keyf, reverse=self.sort_desc):
+                if needle and needle not in s.title.lower() and needle not in s.cwd.lower():
+                    continue
+                status = "-" if same else status_in(dst, s)
+                tag = "missing" if s.transcript is None else ("todo" if status in ("Not in target", "Target is older") else "")
+                title = s.title + ("   (open in Claude now)" if s.session_id in live else "")
+                iid = self.tree.insert("", "end", tags=(tag,), values=(
+                    title, Path(s.cwd).name, fmt_time(s.activity), s.data.get("completedTurns") or "",
+                    fmt_size(s.transcript_size), status))
+                self.rows[iid] = s
+            self.count.set(f"{len(self.rows)} of {len(src.sessions)} shown")
+            self.show_detail()
+
+        def sort_by(self, col: str) -> None:
+            self.sort_desc = not self.sort_desc if col == self.sort_col else col in ("activity", "turns", "size")
+            self.sort_col = col
+            self.fill()
+
+        def selected(self) -> list[Session]:
+            return [self.rows[iid] for iid in self.tree.selection() if iid in self.rows]
+
+        def show_detail(self) -> None:
+            sel = self.selected()
+            if len(sel) != 1:
+                self.detail.set(f"{len(sel)} conversations selected." if sel else "Select a conversation to see where it lives on disk.")
+                return
+            s = sel[0]
+            where = plain(s.transcript) if s.transcript else "NOT FOUND - cannot be resumed"
+            self.detail.set(f"Folder: {s.cwd}\nTranscript: {where}\nSidebar record: {s.path}")
+
+        # -- actions
+        def rename(self, box) -> None:
+            acct = self.current(box)
+            if acct is None:
+                return
+            hint = acct.sessions[0].title if acct.sessions else "no conversations yet"
+            name = simpledialog.askstring("Name this account", f"Account id {acct.account_id}\nMost recent conversation: {hint}\n\n"
+                                          "Give it a name you will recognise (for example Work or Personal):",
+                                          initialvalue=self.names.get(acct.key, ""), parent=self)
+            if name is None:
+                return
+            if name.strip():
+                self.names[acct.key] = name.strip()
+            else:
+                self.names.pop(acct.key, None)
+            save_names(self.names)
+            self.rescan()
+
+        def swap(self) -> None:
+            i, j = self.src_box.current(), self.dst_box.current()
+            if i >= 0 and j >= 0:
+                self.src_box.current(j)
+                self.dst_box.current(i)
+                self.fill()
+
+        def select_latest(self) -> None:
+            usable = [iid for iid, s in self.rows.items() if s.transcript is not None]
+            if usable:
+                best = max(usable, key=lambda iid: self.rows[iid].activity)
+                self.tree.selection_set(best)
+                self.tree.see(best)
+
+        def select_needed(self) -> None:
+            dst = self.current(self.dst_box)
+            if dst:
+                self.tree.selection_set([iid for iid, s in self.rows.items()
+                                         if s.transcript is not None and status_in(dst, s) in ("Not in target", "Target is older")])
+
+        def copy(self) -> None:
+            src, dst = self.current(self.src_box), self.current(self.dst_box)
+            picked = self.selected()
+            if not picked:
+                messagebox.showinfo("Claude Handoff", "Select one or more conversations first.", parent=self)
+                return
+            replacing = [s for s in picked if dst.find(s.session_id)]
+            newer = [s for s in replacing if status_in(dst, s) == "Target is NEWER"]
+            msg = (f"Copy {len(picked)} conversation(s)\n\nfrom:  {short_name(src, self.names)}\n"
+                   f"to:      {short_name(dst, self.names)}\n")
+            if replacing:
+                msg += f"\n{len(replacing)} already exist in the target and will be replaced (the old versions are backed up)."
+            if newer:
+                msg += f"\n\nWARNING: {len(newer)} of them are NEWER in the target account than in the source."
+            if dst.signed_in:
+                msg += ("\n\nClaude is signed in to the target account right now. Quit Claude completely before copying "
+                        "(tray icon > Quit), otherwise it will not show the new sessions and may overwrite them.")
+            if not messagebox.askokcancel("Confirm copy", msg, parent=self, icon="warning" if (newer or dst.signed_in) else "question"):
+                return
+            try:
+                n = copy_sessions(picked, src, dst, use_target_connectors=self.connectors.get(), log=self.log)
+            except Exception as exc:  # show the failure rather than dying silently
+                messagebox.showerror("Copy failed", str(exc), parent=self)
+                self.log(f"ERROR: {exc}")
+                return
+            self.rescan()
+            if n:
+                self.log("Next: in Claude, sign out and sign in with the target account (or restart Claude if it is "
+                         "already on that account). The conversations appear in the Code tab sidebar.")
+
+        def export(self) -> None:
+            src = self.current(self.src_box)
+            if src is None:
+                messagebox.showinfo("Claude Handoff", "No account found to export from.", parent=self)
+                return
+            ExportDialog(self, self.selected(), src)
+
+        def import_zip(self, path: str | None = None):
+            if not self.accounts:
+                messagebox.showinfo("Claude Handoff", "No Claude desktop account found on this PC.\n\nSign in to the Claude "
+                                    "desktop app, start one Code session, then press Rescan and try again.", parent=self)
+                return None
+            path = path or filedialog.askopenfilename(parent=self, title="Choose a Claude Handoff export",
+                                                      filetypes=[("Claude Handoff export", "*.zip"), ("All files", "*.*")])
+            if not path:
+                return None
+            try:
+                bundle = Bundle(path)
+            except ValueError as exc:
+                messagebox.showerror("Cannot open export", str(exc), parent=self)
+                return None
+            return ImportDialog(self, bundle)
+
+        def undo(self) -> None:
+            found = pending_undo()
+            if not found:
+                messagebox.showinfo("Claude Handoff", "There is nothing to undo.", parent=self)
+                return
+            info = found[1]
+            if messagebox.askokcancel("Undo last change", f"Undo the {info.get('what') or 'copy'} made at {info['created']}?\n\n"
+                                      "Files Claude has changed since then are left alone.", parent=self):
+                def done(outcome: dict) -> None:
+                    if "error" in outcome:
+                        messagebox.showerror("Undo failed", explain_error(outcome["error"]), parent=self)
+                        self.log(f"ERROR: {outcome['error']}")
+                    self.rescan()
+                self.run_task(self, "Undoing the last change",
+                              lambda progress, log: undo_last(log=log, progress=progress), done, can_cancel=False)
+
+        def open_logs(self) -> None:
+            self.open_backups(STATE_DIR)
+
+        def open_backups(self, folder: Path | None = None) -> None:
+            folder = folder or STATE_DIR / "backups"
+            folder.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(folder)  # noqa: S606 - opens the folder in Explorer
+            else:
+                self.log(f"Backups are in {folder}")
+
+    class Dialog(tk.Toplevel):
+        def __init__(self, app: App, title: str):
+            super().__init__(app)
+            self.app = app
+            self.title(title)
+            self.transient(app)
+            self.bind("<Escape>", lambda _e: self.destroy())
+
+        def place(self) -> None:
+            self.update_idletasks()
+            x = self.app.winfo_rootx() + max(0, (self.app.winfo_width() - self.winfo_width()) // 2)
+            y = self.app.winfo_rooty() + max(0, (self.app.winfo_height() - self.winfo_height()) // 3)
+            self.geometry(f"+{x}+{y}")
+            if not smoke:
+                self.grab_set()
+
+    class ProgressWindow(tk.Toplevel):
+        """Percentage bar, amounts, speed and time left for a running operation."""
+
+        def __init__(self, app: App, parent, title: str, progress: Progress, can_cancel: bool = True):
+            super().__init__(parent)
+            self.app, self.parent, self.progress, self.base_title = app, parent, progress, title
+            self.can_cancel, self.spinning = can_cancel, False
+            self.title(title)
+            self.transient(parent)
+            self.resizable(False, False)
+            self.protocol("WM_DELETE_WINDOW", self.cancel)
+            body = ttk.Frame(self, padding=16)
+            body.pack(fill="both", expand=True)
+            self.phase, self.item = tk.StringVar(value="Starting..."), tk.StringVar()
+            self.percent, self.numbers, self.timing = tk.StringVar(), tk.StringVar(), tk.StringVar()
+            ttk.Label(body, textvariable=self.phase, font="TkHeadingFont").pack(anchor="w")
+            ttk.Label(body, textvariable=self.item, foreground="#555555", width=78).pack(anchor="w", pady=(2, 10))
+            row = ttk.Frame(body)
+            row.pack(fill="x")
+            self.bar = ttk.Progressbar(row, maximum=1000, mode="determinate")
+            self.bar.pack(side="left", fill="x", expand=True, ipady=3)
+            ttk.Label(row, textvariable=self.percent, width=5, anchor="e", font="TkHeadingFont").pack(side="left", padx=(8, 0))
+            ttk.Label(body, textvariable=self.numbers).pack(anchor="w", pady=(10, 0))
+            ttk.Label(body, textvariable=self.timing, foreground="#555555").pack(anchor="w")
+            self.button = ttk.Button(body, text="Cancel", command=self.cancel, state="normal" if can_cancel else "disabled")
+            self.button.pack(anchor="e", pady=(12, 0))
+            self.update_idletasks()
+            x = parent.winfo_rootx() + max(0, (parent.winfo_width() - self.winfo_width()) // 2)
+            y = parent.winfo_rooty() + max(0, (parent.winfo_height() - self.winfo_height()) // 3)
+            self.geometry(f"+{x}+{y}")
+            if not smoke:
+                self.grab_set()
+            self.refresh()
+
+        def refresh(self) -> None:
+            p = self.progress
+            done, total = p.done, p.total
+            elapsed = time.monotonic() - p.started
+            self.phase.set(p.phase or "Starting...")
+            self.item.set(p.item if len(p.item) <= 78 else p.item[:75] + "...")
+            if total <= 0:  # nothing to measure in this phase: show a moving bar
+                if not self.spinning:
+                    self.bar.configure(mode="indeterminate")
+                    self.bar.start(15)
+                    self.spinning = True
+                self.percent.set("")
+                self.numbers.set("")
+                self.timing.set(f"{fmt_duration(elapsed)} elapsed")
+                self.title(self.base_title)
+                return
+            if self.spinning:
+                self.bar.stop()
+                self.bar.configure(mode="determinate")
+                self.spinning = False
+            done = min(done, total)
+            fraction = done / total
+            self.bar["value"] = fraction * 1000
+            percent = f"{int(fraction * 100)}%"
+            self.percent.set(percent)
+            self.title(f"{percent} - {self.base_title}")  # visible on the taskbar too
+            rate = done / elapsed if elapsed >= 1 else 0
+            if p.unit == "bytes":
+                self.numbers.set(f"{fmt_size(done)} of {fmt_size(total)}")
+                speed = f"{fmt_size(rate)}/s" if rate else ""
+            else:
+                self.numbers.set(f"{done} of {total} {p.unit}")
+                speed = ""
+            left = ""
+            if rate and elapsed >= 3 and fraction < 1:
+                seconds = (total - done) / rate
+                if seconds < 60:
+                    left = "less than a minute left"
+                elif seconds < 3600:
+                    left = f"about {round(seconds / 60)} min left"
+                else:
+                    left = f"about {int(seconds // 3600)} h {round(seconds % 3600 / 60)} min left"
+            self.timing.set("   |   ".join(x for x in (f"{fmt_duration(elapsed)} elapsed", speed, left) if x))
+
+        def cancel(self) -> None:
+            if not self.can_cancel or str(self.button["state"]) == "disabled":
+                return
+            if messagebox.askyesno("Stop?", "Stop now?\n\nThe operation would have to be started again from the beginning.",
+                                   parent=self, icon="warning", default="no"):
+                self.progress.cancel()
+                self.button.configure(text="Stopping...", state="disabled")
+
+        def finish(self) -> None:
+            if self.spinning:
+                self.bar.stop()
+            try:
+                self.grab_release()
+            except tk.TclError:
+                pass
+            self.destroy()
+            if self.parent is not self.app and self.parent.winfo_exists() and not smoke:
+                self.parent.grab_set()
+
+    class ExportDialog(Dialog):
+        def __init__(self, app: App, selected: list[Session], account: Account):
+            super().__init__(app, "Export conversations to a zip")
+            everything = [s for a in app.accounts for s in a.sessions]
+            self.scopes = {"selected": selected, "account": account.sessions, "all": everything}
+            self.scope = tk.StringVar(value="selected" if selected else "account")
+            self.extras, self.memory = tk.BooleanVar(value=True), tk.BooleanVar(value=True)
+            body = ttk.Frame(self, padding=14)
+            body.pack(fill="both", expand=True)
+            ttk.Label(body, text="What to export", font="TkHeadingFont").pack(anchor="w")
+            unique = len({s.session_id for s in everything})
+            for key, text in (("selected", f"The {len(selected)} selected conversation(s)"),
+                              ("account", f"Everything in {short_name(account, app.names)} ({len(account.sessions)})"),
+                              ("all", f"Everything in every account on this PC ({unique})")):
+                ttk.Radiobutton(body, text=text, value=key, variable=self.scope, command=self.refresh,
+                                state="normal" if self.scopes[key] else "disabled").pack(anchor="w", padx=10, pady=1)
+            ttk.Label(body, text="Include", font="TkHeadingFont").pack(anchor="w", pady=(10, 0))
+            ttk.Checkbutton(body, text="Sub-agent logs and saved tool outputs (complete history, can be large)",
+                            variable=self.extras, command=self.refresh).pack(anchor="w", padx=10)
+            ttk.Checkbutton(body, text="Project memory (notes Claude saved for these folders)",
+                            variable=self.memory).pack(anchor="w", padx=10)
+            self.size = tk.StringVar()
+            ttk.Label(body, textvariable=self.size, foreground="#555555").pack(anchor="w", pady=(10, 0))
+            ttk.Label(body, foreground="#8a4b00", justify="left", wraplength=app.line * 34, text=(
+                "The zip contains the full conversations, including any file contents, command output and secrets "
+                "that appeared in them. Project files themselves are NOT included; move those with git or by copying "
+                "the folder. Sign-in details are never exported.")).pack(anchor="w", pady=(8, 0))
+            btns = ttk.Frame(body)
+            btns.pack(fill="x", pady=(14, 0))
+            ttk.Button(btns, text="Save zip...", command=self.go).pack(side="right")
+            ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="right", padx=6)
+            self.refresh()
+            self.place()
+
+        def refresh(self) -> None:
+            picked = self.scopes[self.scope.get()]
+            usable = {s.session_id for s in picked if s.transcript is not None}
+            self.estimate = estimate_size(picked, self.extras.get(), self.app.size_cache)
+            self.size.set(f"{len(usable)} conversation(s), about {fmt_size(self.estimate)} before compression.")
+
+        def go(self) -> None:
+            picked = self.scopes[self.scope.get()]
+            if not picked:
+                return
+            path = filedialog.asksaveasfilename(parent=self, title="Save export as", defaultextension=".zip",
+                                                initialfile=f"claude-handoff-{dt.datetime.now():%Y%m%d-%H%M}.zip",
+                                                filetypes=[("Zip file", "*.zip")])
+            if not path:
+                return
+            dest = Path(path)
+            fs, free = volume_info(dest)
+            worries = []
+            if fs.upper() == "FAT32" and self.estimate > 3.5 * 1024 ** 3:
+                worries.append(f"{dest.anchor} is formatted FAT32, which cannot hold a single file larger than 4 GB. This "
+                               f"export is {fmt_size(self.estimate)} before compression, so the zip may hit that limit and "
+                               "fail part way.\n\nTo be safe, reformat the drive as exFAT (this erases it), or export "
+                               "fewer conversations at a time.")
+            if 0 <= free < self.estimate / 2:
+                worries.append(f"{dest.anchor} has only {fmt_size(free)} free and this export is {fmt_size(self.estimate)} "
+                               "before compression. It may not fit.")
+            if worries and not messagebox.askokcancel("Check the destination", "\n\n".join(worries) + "\n\nContinue anyway?",
+                                                      parent=self, icon="warning", default="cancel"):
+                return
+            app, extras, memory = self.app, self.extras.get(), self.memory.get()
+            removable = is_removable(dest)
+            self.destroy()
+
+            def work(progress: Progress, log):
+                return export_bundle(picked, dest, include_extras=extras, include_memory=memory, log=log, progress=progress)
+
+            def done(outcome: dict) -> None:
+                if outcome.get("cancelled"):
+                    app.log("Export cancelled. No zip was saved.")
+                    return
+                if "error" in outcome:
+                    app.log(f"ERROR: {outcome['error']}")
+                    messagebox.showerror("Export failed", explain_error(outcome["error"]) + "\n\nNo zip was saved.", parent=app)
+                    return
+                result = outcome["value"]
+                eject = "\n\nEject the drive from the taskbar (Safely Remove Hardware) before unplugging it." if removable else ""
+                missed = ("\n\nNOT exported because they could not be read:\n  " + "\n  ".join(result["skipped"][:8])
+                          + ("\n  ..." if len(result["skipped"]) > 8 else "")) if result.get("skipped") else ""
+                (messagebox.showwarning if missed else messagebox.showinfo)(
+                    "Export complete", f"{result['sessions']} conversation(s) saved to\n{result['path']}\n"
+                    f"({fmt_size(result['size'])})\n\nThe file was read back and checked. Copy it to the other PC, open "
+                    "Claude Handoff there and choose Import from zip." + missed + eject, parent=app)
+
+            app.run_task(app, f"Exporting to {dest}", work, done, leftovers=[str(dest) + ".part"])
+
+    class ImportDialog(Dialog):
+        def __init__(self, app: App, bundle: Bundle):
+            super().__init__(app, f"Import from {bundle.path.name}")
+            self.bundle, line = bundle, app.line
+            self.local = index_transcripts(app.projects_dirs)
+            self.folder_map: dict[str, str] = {}
+            self.protocol("WM_DELETE_WINDOW", self.close)
+            self.bind("<Escape>", lambda _e: self.close())
+            body = ttk.Frame(self, padding=12)
+            body.pack(fill="both", expand=True)
+            m = bundle.manifest
+            ttk.Label(body, foreground="#555555", text=(
+                f"Exported {str(m.get('created', ''))[:16].replace('T', ' ')} on {m.get('platform')}  |  "
+                f"{len(bundle.sessions)} conversation(s)  |  {fmt_size(bundle.path.stat().st_size)}")).pack(anchor="w")
+
+            ttk.Label(body, text="1. Conversations to import", font="TkHeadingFont").pack(anchor="w", pady=(8, 2))
+            frame, self.sessions = make_tree(body, (("title", "Conversation", 300), ("project", "Project folder", 170),
+                                                    ("activity", "Last activity", 125), ("here", "Compared with this PC", 150)),
+                                             line, height=min(8, max(3, len(bundle.sessions))))
+            frame.pack(fill="both", expand=True)
+            self.session_rows: dict[str, dict] = {}
+            for s in bundle.sessions:
+                iid = self.sessions.insert("", "end", values=(s.get("title"), re.split(r"[\\/]", s["cwd"])[-1],
+                                                              fmt_time(s.get("activity") or 0), bundle.local_status(s, self.local)))
+                self.session_rows[iid] = s
+            self.sessions.selection_set(list(self.session_rows))
+            self.sessions.bind("<<TreeviewSelect>>", lambda _e: self.refresh_folders())
+
+            ttk.Label(body, text="2. Accounts to add them to  (click to tick several)", font="TkHeadingFont").pack(anchor="w", pady=(10, 2))
+            self.accounts = tk.Listbox(body, selectmode="multiple", exportselection=False, activestyle="none",
+                                       height=min(5, max(2, len(app.accounts))))
+            for a in app.accounts:
+                self.accounts.insert("end", "  " + label(a, app.names))
+            self.accounts.pack(fill="x")
+            first = app.default_source()
+            self.accounts.selection_set(first)
+
+            ttk.Label(body, text="3. Where each project folder is on this PC", font="TkHeadingFont").pack(anchor="w", pady=(10, 2))
+            frame, self.folders = make_tree(body, (("old", "Folder on the original PC", 300), ("new", "Folder on this PC", 300),
+                                                   ("state", "Status", 150)), line, height=3, selectmode="browse")
+            frame.pack(fill="x")
+            self.folders.bind("<Double-1>", lambda _e: self.change_folder())
+            self.folders.bind("<<TreeviewSelect>>", lambda _e: self.show_folder())
+            self.folder_detail = tk.StringVar()
+            ttk.Label(body, textvariable=self.folder_detail, foreground="#555555", justify="left",
+                      wraplength=line * 50).pack(anchor="w", pady=(2, 0))
+            ttk.Button(body, text="Change folder for the selected row...", command=self.change_folder).pack(anchor="w", pady=(4, 0))
+
+            opts = ttk.Frame(body)
+            opts.pack(fill="x", pady=(10, 0))
+            ttk.Label(opts, text="If a conversation is already on this PC:").pack(side="left")
+            self.policy = ttk.Combobox(opts, state="readonly", values=list(POLICIES.values()), width=40)
+            self.policy.current(0)
+            self.policy.pack(side="left", padx=6)
+            self.memory = tk.BooleanVar(value=bool(bundle.memory))
+            ttk.Checkbutton(body, text="Also import project memory (existing notes on this PC are never overwritten)",
+                            variable=self.memory, state="normal" if bundle.memory else "disabled").pack(anchor="w", pady=(6, 0))
+
+            btns = ttk.Frame(body)
+            btns.pack(fill="x", pady=(12, 0))
+            ttk.Button(btns, text="Import", command=self.go).pack(side="right")
+            ttk.Button(btns, text="Cancel", command=self.close).pack(side="right", padx=6)
+            ttk.Button(btns, text="Preview (change nothing)", command=lambda: self.go(dry_run=True)).pack(side="left")
+            self.refresh_folders()
+            self.place()
+
+        def close(self) -> None:
+            self.bundle.close()
+            self.destroy()
+
+        def chosen_ids(self) -> set[str]:
+            return {self.session_rows[i]["sessionId"] for i in self.sessions.selection()}
+
+        def refresh_folders(self) -> None:
+            self.folders.delete(*self.folders.get_children())
+            for cwd in self.bundle.folders(self.chosen_ids()):
+                new = self.folder_map.setdefault(cwd, suggest_folder(cwd, self.bundle.manifest.get("home")))
+                try:
+                    encode_project_dir(new)
+                    state = "Found" if Path(new).is_dir() else "Will be created (empty)"
+                except ValueError:
+                    state = "Path too long - change it"
+                self.folders.insert("", "end", iid=cwd, values=(cwd, new, state))
+            rows = self.folders.get_children()
+            if rows:
+                self.folders.selection_set(rows[0])
+            self.show_folder()
+
+        def show_folder(self) -> None:
+            sel = self.folders.selection()
+            self.folder_detail.set(f"Was:  {sel[0]}\nNow:  {self.folder_map[sel[0]]}" if sel else "")
+
+        def change_folder(self) -> None:
+            sel = self.folders.selection()
+            if not sel:
+                return
+            start = Path(self.folder_map[sel[0]])
+            while not start.is_dir() and start != start.parent:
+                start = start.parent
+            name = re.split(r"[\\/]", sel[0])[-1]
+            picked = filedialog.askdirectory(parent=self, initialdir=str(start), mustexist=False,
+                                             title=f"Folder on this PC for {name}")
+            if picked:
+                self.folder_map[sel[0]] = str(Path(picked))
+                self.refresh_folders()
+
+        def go(self, dry_run: bool = False) -> None:
+            ids = self.chosen_ids()
+            targets = [self.app.accounts[i] for i in self.accounts.curselection()]
+            if not ids or not targets:
+                messagebox.showinfo("Claude Handoff", "Choose at least one conversation and one account.", parent=self)
+                return
+            policy = list(POLICIES)[self.policy.current()]
+            folder_map = {cwd: self.folder_map[cwd] for cwd in self.bundle.folders(ids)}
+            if not dry_run:
+                names = ", ".join(short_name(a, self.app.names) for a in targets)
+                msg = f"Import {len(ids)} conversation(s) into: {names}\n\nAnything replaced is backed up and can be undone."
+                live = [a for a in targets if a.signed_in]
+                if live:
+                    msg += ("\n\nClaude is signed in to one of these accounts right now. Quit Claude completely first "
+                            "(tray icon > Quit), otherwise it will not show the imported conversations and may overwrite them.")
+                if not messagebox.askokcancel("Confirm import", msg, parent=self, icon="warning" if live else "question"):
+                    return
+            app, bundle = self.app, self.bundle
+            memory, connectors, projects_dirs = self.memory.get(), app.connectors.get(), app.projects_dirs
+
+            def work(progress: Progress, log):
+                return import_bundle(bundle, ids, targets, folder_map, projects_dirs=projects_dirs, policy=policy,
+                                     include_memory=memory, use_target_connectors=connectors, dry_run=dry_run,
+                                     log=log, progress=progress)
+
+            def done(outcome: dict) -> None:
+                if outcome.get("cancelled"):
+                    if not dry_run:
+                        app.rescan()
+                        messagebox.showinfo("Import stopped", "The import was stopped part way.\n\nConversations finished "
+                                            "before that are in place. Undo last change removes them again.", parent=self)
+                    return
+                if "error" in outcome:
+                    app.log(f"ERROR: {outcome['error']}")
+                    messagebox.showerror("Import failed", explain_error(outcome["error"]), parent=self)
+                    return
+                n = outcome["value"]
+                if dry_run:
+                    messagebox.showinfo("Preview", f"{n} conversation(s) would be imported. Nothing was changed.\n\n"
+                                        "The details are in the log at the bottom of the main window.", parent=self)
+                    return
+                self.close()
+                app.rescan()
+                messagebox.showinfo("Import complete", f"{n} conversation(s) imported.\n\nStart Claude (or sign in to the "
+                                    "account you chose) and open the Code tab. Details are in the log.", parent=app)
+
+            app.run_task(self, ("Previewing " if dry_run else "Importing ") + bundle.path.name, work, done)
+
+    app = App()
+    if crash_note:
+        app.log(crash_note)
+    if crash_note and not smoke:
+        app.after(400, lambda: messagebox.showwarning(
+            "Claude Handoff", crash_note + f"\n\nThis is also recorded in the log folder ({STATE_DIR}). If it happens again, "
+            "send the files in that folder to whoever gave you Claude Handoff.", parent=app))
+    if smoke:
+        def shot(win, suffix: str) -> None:
+            win.update()
+            if args.screenshot:
+                from PIL import ImageGrab
+                win.attributes("-topmost", True)
+                win.lift()
+                win.after(500, app.quit)
+                app.mainloop()
+                x, y = win.winfo_rootx(), win.winfo_rooty()
+                ImageGrab.grab(bbox=(x, y, x + win.winfo_width(), y + win.winfo_height()),
+                               all_screens=True).save(f"{args.screenshot}-{suffix}.png")
+                win.attributes("-topmost", False)
+        app.update()
+        app.select_latest()
+        shot(app, "main")
+        print("smoke main:", len(app.accounts), "accounts,", len(app.rows), "rows")
+        if app.current(app.src_box):
+            dlg = ExportDialog(app, app.selected(), app.current(app.src_box))
+            shot(dlg, "export")
+            print("smoke export:", dlg.size.get())
+            dlg.destroy()
+        if args.smoke_zip:
+            dlg = app.import_zip(args.smoke_zip)
+            shot(dlg, "import")
+            print("smoke import:", len(dlg.session_rows), "sessions,", len(dlg.folders.get_children()), "folders")
+            dlg.close()
+        if args.smoke_export:  # a real export through the background worker and progress window
+            src, dest, outcome, grabbed = app.current(app.src_box), Path(args.smoke_export), {}, False
+            app.run_task(app, f"Exporting to {dest.name}",
+                         lambda progress, log: export_bundle(src.sessions, dest, log=log, progress=progress),
+                         outcome.update)
+            responsive = 0
+            while app.task_running:
+                app.update()
+                responsive += 1
+                win = app.progress_window
+                if win and not grabbed and win.progress.total and win.progress.done > win.progress.total * 0.4:
+                    grabbed = True
+                    print("smoke progress:", win.percent.get(), "|", win.numbers.get(), "|", win.timing.get(), "|", win.item.get()[:50])
+                    shot(win, "progress")
+                if args.smoke_cancel and win and win.progress.done > win.progress.total * 0.2 > 0:
+                    win.progress.cancel()
+                time.sleep(0.01)
+            app.update()
+            print("smoke task:", {k: (v if k != "value" else {x: str(y) for x, y in v.items()}) for k, v in outcome.items()},
+                  "| GUI loop turns while working:", responsive, "| zip exists:", dest.exists(),
+                  "| part left:", dest.with_name(dest.name + ".part").exists())
+        app.destroy()
+        return 0
+    app.mainloop()
+    return 0
+
+
+def attach_console() -> None:
+    """The packaged exe is a windowed program with no console of its own. When it is
+    run with options from a terminal, borrow that terminal so the output is visible."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Entry(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                        ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                        ("parent", wintypes.DWORD), ("priority", ctypes.c_long), ("flags", wintypes.DWORD),
+                        ("exe", ctypes.c_char * 260)]
+
+        k = ctypes.windll.kernel32
+        k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k.Process32First.argtypes = k.Process32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap, entry, parents = k.CreateToolhelp32Snapshot(2, 0), Entry(), {}
+        entry.dwSize = ctypes.sizeof(Entry)
+        more = k.Process32First(snap, ctypes.byref(entry))
+        while more:
+            parents[entry.pid] = entry.parent
+            more = k.Process32Next(snap, ctypes.byref(entry))
+        k.CloseHandle(snap)
+        # The single-file exe starts itself a second time, so the terminal is a grandparent.
+        pid, attached = os.getpid(), False
+        for _ in range(4):
+            pid = parents.get(pid)
+            if not pid:
+                break
+            if k.AttachConsole(pid):
+                attached = True
+                break
+        out = open("CONOUT$" if attached else os.devnull, "w", encoding="utf-8", errors="replace", buffering=1)
+        if attached:
+            out.write("\n")
+    except Exception:
+        out = open(os.devnull, "w", encoding="utf-8")
+    sys.stdout = sys.stdout or out
+    sys.stderr = sys.stderr or out
+
+
+def main() -> int:
+    if len(sys.argv) > 1:
+        attach_console()
+    p = argparse.ArgumentParser(
+        description="Move Claude desktop (Code tab) conversations between accounts and PCs. With no options the GUI opens.",
+        epilog="ACCOUNT is a nickname, 'current' (the signed-in account), or the start of an account id.")
+    p.add_argument("--version", action="version", version=f"Claude Handoff {__version__}")
+    p.add_argument("--list", action="store_true", help="print every account and conversation found, then exit")
+    p.add_argument("--copy", metavar="WHAT", help="copy between accounts on this PC: 'latest', 'all' (everything the "
+                   "target lacks or has older), or session ids separated by commas; needs --from and --to")
+    p.add_argument("--export", metavar="ZIP", help="write conversations to a zip for another PC (see --from, --sessions)")
+    p.add_argument("--import", dest="import_zip", metavar="ZIP", help="import a zip made by --export; needs --to")
+    p.add_argument("--inspect", metavar="ZIP", help="show what a zip contains and how it compares with this PC")
+    p.add_argument("--from", dest="source", metavar="ACCOUNT", help="source account (for --export also 'all', the default)")
+    p.add_argument("--to", dest="target", metavar="ACCOUNT", help="target account; --import accepts several separated by commas, or 'all'")
+    p.add_argument("--sessions", metavar="WHAT", help="for --export / --import: 'all' (default), 'latest' (export only), or session ids separated by commas")
+    p.add_argument("--map", action="append", metavar="OLD=NEW", help="for --import: folder on the original PC = folder on this PC (repeatable)")
+    p.add_argument("--on-conflict", choices=list(POLICIES), default="newest", help="for --import: what to do with conversations already on this PC")
+    p.add_argument("--no-extras", action="store_true", help="for --export: leave out sub-agent logs and saved tool outputs")
+    p.add_argument("--no-memory", action="store_true", help="for --export / --import: leave out project memory")
+    p.add_argument("--keep-connectors", action="store_true", help="keep the original account's connector list in copied records")
+    p.add_argument("--dry-run", action="store_true", help="show what --copy or --import would do without writing anything")
+    p.add_argument("--undo", action="store_true", help="reverse the most recent copy or import")
+    p.add_argument("--data-root", action="append", metavar="DIR", help="desktop app data folder (overrides auto-detection)")
+    p.add_argument("--projects-dir", action="append", metavar="DIR", help="Claude Code projects folder (overrides auto-detection)")
+    p.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--smoke-zip", help=argparse.SUPPRESS)
+    p.add_argument("--smoke-export", help=argparse.SUPPRESS)
+    p.add_argument("--smoke-cancel", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--screenshot", help=argparse.SUPPRESS)
+    args = p.parse_args()
+    adopt_old_settings()
+    setup_diagnostics()
+    if args.list or args.copy or args.undo or args.export or args.import_zip or args.inspect:
+        try:
+            return run_cli(args)
+        except ValueError as exc:
+            raise SystemExit(f"Error: {exc}") from None
+    return run_gui(args, smoke=args.smoke)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

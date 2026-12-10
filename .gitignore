@@ -1,0 +1,48 @@
+# Nothing personal or machine-specific belongs in this repository.
+
+# Conversation exports. These zips hold full conversations, including file
+# contents, command output and any secrets that appeared in them.
+*.zip
+*.zip.part
+*.part
+
+# The tool's own settings, logs, undo backups and crash notes
+.claude-handoff/
+.claudely/
+*.log
+*.log.1
+running.json
+accounts.json
+backups/
+*.claudely-tmp
+
+# Claude Code / desktop app data and local settings
+.claude/
+.claude.json
+CLAUDE.local.md
+claude-code-sessions/
+*.jsonl
+
+# Credentials and local environment
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
+
+# Built program: published as a Release, not committed
+*.exe
+build/
+dist/
+*.spec
+
+# Python and editor leftovers
+__pycache__/
+*.pyc
+.venv/
+venv/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
