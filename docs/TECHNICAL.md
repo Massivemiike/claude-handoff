@@ -1,4 +1,4 @@
-# Claude Handoff 2.3: technical notes
+# Claude Handoff 2.4: technical notes
 
 Moves Claude desktop app **Code tab** conversations between accounts on one PC, and
 between PCs through a zip file. For a quick start see the [README](../README.md); for

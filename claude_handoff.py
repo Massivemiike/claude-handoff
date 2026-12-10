@@ -54,7 +54,7 @@ try:
 except (ImportError, ValueError):  # not Windows
     ctypes = wintypes = None
 
-__version__ = "2.3"
+__version__ = "2.4"
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 SESSION_ID_RE = re.compile(r"^local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
