@@ -115,3 +115,7 @@ tested on Windows 11.
 - [HOWTO.md](HOWTO.md): the full step-by-step guide, written to be shared with other users.
 - [docs/TECHNICAL.md](docs/TECHNICAL.md): how the desktop app stores conversations, what
   is in a zip, what import rewrites, reliability measures and the command line.
+
+## License
+
+[MIT](LICENSE). Free to use, change and share, with no warranty.
