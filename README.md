@@ -68,8 +68,10 @@ Memory, instructions and skills are shared by all accounts on a PC, so only the 
 4. Start Claude and open the Code tab.
 
 The zip holds the conversations and what Claude learned while working on them: project
-memory, `CLAUDE.md` files, rules, skills, commands, agents and `HANDOFF.md`. It does not hold
-your code (use git or copy the folder), settings or credentials, or memory that a claude.ai
+memory, `CLAUDE.md` files, rules, skills, commands, agents and `HANDOFF.md`, plus a testing
+record: which test and check commands were routine, worked out from the conversations, so the new
+session knows to run them. It does not hold
+your code or test files (use git or copy the folder), settings or credentials, or memory that a claude.ai
 account keeps on Anthropic's servers. See [the details](docs/TECHNICAL.md#what-export-puts-in-the-zip).
 
 <p align="center">

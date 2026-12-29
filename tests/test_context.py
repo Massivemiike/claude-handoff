@@ -197,7 +197,7 @@ class ContextTest(Base):
         self.load()
         self.assertEqual(mine.read_text(), "where we are")
         self.assertEqual(mine.stat().st_mtime, 2000)
-        self.assertIn("Read HANDOFF.md and your memory first", "\n".join(self.lines))
+        self.assertIn("Read HANDOFF.md, the testing record and your memory first", "\n".join(self.lines))
         once = tree(self.b.home)
         self.load()
         self.assertEqual(tree(self.b.home), once)
@@ -263,7 +263,7 @@ class ContextTest(Base):
             with self.assertRaises(ValueError):
                 ch.import_bundle(bundle, None, targets, {}, projects_dirs=[self.b.projects], log=quiet)
         for value in ("all", "one,two"):
-            args = mock.Mock(import_zip=str(self.zip), target=value, export=None, undo=False, copy=None, inspect=None,
+            args = mock.Mock(import_zip=str(self.zip), target=value, export=None, undo=False, copy=None, inspect=None, testing_report=None,
                              dry_run=True, data_root=[str(self.b.root)], projects_dir=[str(self.b.projects)])
             with self.assertRaisesRegex(SystemExit, "one account at a time"):
                 ch.run_cli(args)

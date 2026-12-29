@@ -33,9 +33,20 @@ file is not signed by a publisher. Click **More info**, then **Run anyway**.
 ## Before every move: have Claude write down what it knows
 
 In Claude Handoff click **Copy 'before you switch' prompt**, paste it into the conversation and
-let Claude finish. It saves your preferences, decisions and gotchas to memory and writes
-`HANDOFF.md` in the project folder. Both travel with a move. A move goes to one account at a time.
-After the move, start the new session with: "Read HANDOFF.md and your memory first, then continue."
+let Claude finish. It saves your preferences, decisions, gotchas and testing routine to memory and
+writes `HANDOFF.md` in the project folder. Both travel with a move. A move goes to one account at a time.
+After the move, start the new session with:
+"Read HANDOFF.md, the testing record and your memory first, then run the tests to confirm everything works before continuing."
+
+### The testing record
+
+On every copy, export and import (with **Memory, instructions and skills** left ticked),
+Claude Handoff also reads the conversations for the test and check commands that were run, looks
+at the project folder for test settings, and saves a short note, `testing-handoff.md`, in the
+project's memory: the suites, the commands, how often and when they ran and how they last went.
+It is worked out from history, so it can miss things or list a command that no longer exists.
+The test files themselves are **not** in the zip: they travel with your project, through git or a
+copy of the folder.
 
 ---
 

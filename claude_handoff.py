@@ -30,6 +30,7 @@ import datetime as dt
 import faulthandler
 import hashlib
 import json
+import math
 import os
 import platform
 import queue
@@ -54,7 +55,7 @@ try:
 except (ImportError, ValueError):  # not Windows
     ctypes = wintypes = None
 
-__version__ = "2.5"
+__version__ = "2.6"
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 SESSION_ID_RE = re.compile(r"^local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
@@ -824,7 +825,8 @@ def encode(data: dict) -> bytes:
 
 
 def copy_sessions(sessions: list[Session], source: Account, target: Account, *,
-                  use_target_connectors: bool = True, dry_run: bool = False, log=print) -> int:
+                  use_target_connectors: bool = True, dry_run: bool = False, log=print,
+                  include_memory: bool = True, progress: Progress | None = None) -> int:
     if source.path.resolve() == target.path.resolve():
         raise ValueError("Source and target are the same account.")
     journal = Journal(f"copy of {len(sessions)} conversation(s) between accounts", dry_run)
@@ -834,16 +836,22 @@ def copy_sessions(sessions: list[Session], source: Account, target: Account, *,
             if s.transcript is None:
                 log(f"SKIP  {s.title} - its transcript file was not found, nothing to resume.")
                 continue
+            if progress:
+                progress.item = s.title
+                progress.check()
             data, notes = prepare_record(s.data, s.session_id, target, use_target_connectors)
             status = journal.write(target.path / s.path.name, encode(data), s.title)
             verb = {"add": "ADD", "replace": "REPLACE", "same": "UNCHANGED"}[status]
             log(f"{('WOULD ' + verb.lower()) if dry_run and status != 'same' else verb:13} {s.title}"
                 + "".join(f"\n                - {n}" for n in notes))
             done += status != "same"
+        tested = include_memory and save_testing(sessions, journal, log, progress)
     finally:
         journal.commit(log)
     shared_note(sessions, log)
     log(f"{'Would copy' if dry_run else 'Copied'} {done} conversation(s).")
+    if tested and not dry_run:
+        log(f'Start the new session with: "{START_PROMPT}"')
     return done
 
 
@@ -947,7 +955,9 @@ IMPORT_RE = re.compile(r"(?:^|(?<=\s))@([^\s`'\"()<>@]+)")
 PLUGIN_RE = re.compile(r"^[\w.@-]{1,120}$")
 HANDOFF_PROMPT = ("Before I switch accounts, save to memory everything lasting you learned in this session that a new "
                   "session would need: my preferences and corrections, decisions and why, options we rejected and why, "
-                  "what we tried that failed, gotchas, and commands that work. Then write HANDOFF.md in the project "
+                  "what we tried that failed, gotchas, and commands that work. Also save the project's testing routine: which "
+                  "test suites and checks exist, what each covers, the exact commands, which rounds you run before "
+                  "calling work done, and any that currently fail. Then write HANDOFF.md in the project "
                   "folder, replacing any old one, with the goal, the current state (done, half-finished, untested), "
                   "next steps and open questions. Keep it short; the full conversation moves too. Do not include "
                   "passwords, keys or other secrets.")
@@ -1310,6 +1320,718 @@ def shared_note(sessions: list[Session], log) -> None:
                              "no project memory saved; instructions and skills are shared by both accounts"))
 
 
+# ------------------------------------------------------------ testing record
+
+# A new session can read the tests, but not know which of them were routine or how they were run.
+# The transcripts show that, so a short memory note is made from them.
+RECORD_NAME = "testing-handoff.md"
+RECORD_LINE = (f"- [Testing record]({RECORD_NAME}) - test suites and commands this project relies on; "
+               "run them before and after changes")
+BEGIN_MARK, END_MARK = "<!-- claude-handoff:testing:begin -->", "<!-- claude-handoff:testing:end -->"
+RECORD_LIMIT, COMMAND_LIMIT = 40, 200
+RESULTS = ("passed", "failed", "finished", "ended with an error", "running in background", "no result recorded")
+START_PROMPT = ("Read HANDOFF.md, the testing record and your memory first, then run the tests to confirm "
+                "everything works before continuing.")
+HINT_RE = re.compile(rb"test|spec|lint|type-?check|check|jest|mocha|playwright|cypress|tox|nox|rspec|phpunit|pester"
+                     rb"|tsc|ruff|mypy|clippy|verify|e2e|smoke|build", re.I)
+RESULT_ID_RE = re.compile(rb'"tool_use_id":\s*"([^"]+)"')
+WORD_RE = re.compile(r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"'])+|["']""")
+ENV_RE = re.compile(r"^[A-Za-z_]\w*=")
+SCRATCH_RE = re.compile(r"scratchpad|[\\/]te?mp[\\/]claude\b", re.I)  # throwaway checks, not the project's
+SECRET_FLAG = r"(?:token|secret|passw(?!ithnotests)|pwd|api[-_]?key|key|auth|credential)"
+UNSAFE_RE = re.compile(r"(?i)\b(?:bearer|basic)\s+[\w+/=.-]{8,}|authorization\s*:|://[^/\s\"']+@|-----BEGIN")
+# a user:password pair, or a request header: too many shapes to mask, so the command is dropped
+LOGIN_RE = re.compile(r"(?<!\S)(?:-u|--user)[\s=]*[\"']?[^\s\"':=]+:\S|(?<!\S)(?:-H|--headers?)(?![\w-])"
+                      r"|(?i:\b(?:cookie|x-[\w-]*(?:key|token|auth|secret)[\w-]*)\s*:)")
+KNOWN_KEY_RE = re.compile(r"\b(?:sk-|ghp_|gho_|github_pat_|glpat-|xox[abpr]-|AKIA|ASIA|eyJ|AIza)[\w-]{6,}")
+TEST_TOOLS = {"pytest", "py.test", "tox", "nox", "vitest", "jest", "mocha", "phpunit", "rspec", "ctest", "eslint",
+              "ruff", "mypy", "shellcheck", "invoke-pester"}
+TEST_WORDS = {"test", "tests", "smoke", "verify", "e2e"}
+CD_WORDS = {"cd", "set-location", "sl", "pushd", "push-location"}
+INTERPRETERS = {"node", "bash", "sh", "zsh", "pwsh", "powershell", "deno", "tsx", "ts-node", "ruby"}
+SCRIPT_EXTS = (".sh", ".ps1", ".py", ".cmd", ".bat", ".js", ".mjs", ".cjs", ".ts")
+
+
+def redact_command(cmd: str) -> str | None:
+    """The command with anything that may be a secret masked, or None if it cannot be made safe."""
+    if UNSAFE_RE.search(cmd) or KNOWN_KEY_RE.search(cmd) or LOGIN_RE.search(cmd):
+        return None
+
+    def assignment(m: re.Match) -> str:
+        name, value = m.group(1), m.group(2)
+        plain_value = re.fullmatch(r"[\"']?[\w./:\\-]{0,40}[\"']?", value)
+        return m.group(0) if plain_value and not re.search(SECRET_FLAG, name, re.I) else f"{name}=***"
+    cmd = re.sub(r"(?<![\w$-])([A-Za-z_]\w*)=(\"[^\"]*\"|'[^']*'|[^\s;&|`]*)", assignment, cmd)
+    cmd = re.sub(rf"(?i)((?<!\S)(?:--?[\w-]*{SECRET_FLAG}[\w-]*|--(?:[\w-]+-)?pass(?![\w-])))(\s+|=|:)(\"[^\"]*\"|'[^']*'|[^-\s\"'`][^\s`]*)",
+                 r"\1\2***", cmd)
+    for piece in re.split(r"[\\/.:=,;\s\"'`()\[\]{}&|<>@#?+_-]+", cmd):
+        if len(piece) >= 32 or (len(piece) >= 20 and re.search(r"\d", piece) and re.search(r"[A-Za-z]", piece)):
+            return None
+    for word in cmd.split():
+        if len(word) >= 32 and not re.search(r"[\\/.:]", word) and all(
+                re.search(p, word) for p in (r"[a-z]", r"[A-Z]", r"\d")):
+            return None
+    return cmd
+
+
+def split_command(cmd: str, powershell: bool = False) -> list[str]:
+    """A shell line cut into simple commands. Quoted text, heredocs and comments never start one."""
+    cmd = cmd.replace("\r\n", "\n")
+    cmd = re.sub(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n.*?^[ \t]*\2[ \t]*$", " ", cmd, flags=re.S | re.M)
+    cmd = re.sub(r"@(['\"])\n.*?\n\1@", " ", cmd, flags=re.S)
+    cmd = cmd.replace("`\n" if powershell else "\\\n", " ")
+    cmd = re.sub(r"\d?>&\d|&?\d?>>?[ \t]*(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)(?=\s|$|[;&|])",
+                 lambda m: m.group(0) if cmd[:m.start()].count('"') % 2 else " ", cmd)
+    out, cur, quote, i = [], [], "", 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if quote:
+            if ch == "\\" and quote == '"' and not powershell:
+                cur.append(cmd[i:i + 2])
+                i += 2
+                continue
+            quote = "" if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#" and (not cur or cur[-1][-1:].isspace()):
+            while i < len(cmd) and cmd[i] != "\n":
+                i += 1
+            continue
+        elif ch in ";&|\n":
+            out.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    out.append("".join(cur))
+    return [s.strip() for s in out if s.strip()]
+
+
+def unquote(word: str) -> str:
+    return word[1:-1] if len(word) > 1 and word[0] == word[-1] and word[0] in "\"'" else word
+
+
+def program_name(word: str) -> str:
+    name = re.split(r"[\\/]", unquote(word))[-1].lower()
+    return re.sub(r"\.(exe|cmd|bat)$", "", name)
+
+
+def test_named(name: str) -> bool:
+    """True if a script or target name says it tests something ('latest' and 'contest' do not)."""
+    name = re.sub(r"([a-z])([A-Z])", r"\1-\2", name).lower()
+    return any(p in TEST_WORDS or p.startswith(("test", "smoke", "verify")) for p in re.split(r"[:_.\-]+", name))
+
+
+def check_script(name: str) -> bool:
+    """A package.json script that tests or checks."""
+    return name == "t" or test_named(name) or bool(
+        re.match(r"(lint|typecheck|type-check|tsc|build|check)([:_.\-]|$)", name))
+
+
+def is_check(words: list[str]) -> bool:
+    """True if a simple command (as words) runs tests or checks. Only the program run is looked at,
+    so a test tool named in a commit message, an echo or a search pattern does not count."""
+    if words and re.match(r"[A-Za-z_]\w*=\$?\(", words[0]):  # a list or a captured output, not a run
+        return False
+    while words and (ENV_RE.match(words[0]) or words[0] in ("then", "do", "else", "if", "{", "(", "!", ".")):
+        words = words[1:]
+    if not words:
+        return False
+    exe, args = program_name(words[0]).lstrip("("), [unquote(w) for w in words[1:]]
+    if any(a in ("--version", "--help") for a in args):
+        return False
+    plain_args = [a for a in args if not a.startswith("-")]
+
+    def rest(skip: int = 0) -> bool:
+        tail = words[1 + skip:]
+        while tail and tail[0].startswith("-"):
+            tail = tail[1:]
+        return is_check(tail)
+
+    if exe in ("env", "time", "nice", "sudo", "nohup", "xvfb-run", "winpty", "cross-env", "npx", "bunx"):
+        return rest()
+    if exe == "timeout":
+        return rest(1)
+    if exe in ("poetry", "uv", "pipenv", "pdm", "rye", "hatch", "bundle"):
+        return bool(args) and args[0] in ("run", "exec") and rest(1)
+    if re.fullmatch(r"python[\d.]*|py|\$\{?\w*(python|py)\}?", exe):
+        for i, a in enumerate(args):
+            if a == "-m":
+                return i + 1 < len(args) and (args[i + 1] == "unittest" or is_check(words[i + 2:]))
+            if a == "-c" or a == "-":
+                return False
+            if not a.startswith("-"):
+                return a.endswith(".py") and (test_named(re.split(r"[\\/]", a)[-1][:-3]) or "--smoke" in args)
+        return False
+    if exe in ("npm", "pnpm", "yarn", "bun"):
+        tail = list(args)
+        while tail and tail[0].startswith("-"):
+            tail = tail[2 if tail[0] in ("--prefix", "-C", "--filter", "-w", "--workspace", "--cwd") else 1:]
+        if not tail:
+            return False
+        if tail[0] in ("exec", "dlx"):
+            return is_check([w for w in tail[1:] if w != "--"])
+        if tail[0] in ("run", "run-script"):
+            return len(tail) > 1 and check_script(tail[1])
+        if tail[0] in ("install", "i", "add", "remove", "uninstall", "ci", "init", "create", "why", "info", "view"):
+            return False
+        if exe != "npm" and program_name(tail[0]) in TEST_TOOLS | {"playwright", "cypress", "tsc", "vue-tsc"}:
+            return is_check(tail)
+        return tail[0] in ("test", "t", "tst") or (exe != "npm" and check_script(tail[0]))
+    if exe in TEST_TOOLS:
+        return True
+    if exe in ("tsc", "vue-tsc"):
+        return "--noEmit" in args
+    if exe == "playwright":
+        return bool(plain_args) and plain_args[0] == "test"
+    if exe == "cypress":
+        return bool(plain_args) and plain_args[0] == "run"
+    if exe == "go":
+        return bool(args) and args[0] == "test"
+    if exe == "cargo":
+        return bool(plain_args) and [a for a in plain_args if not a.startswith("+")][:1] in (["test"], ["clippy"], ["nextest"])
+    if exe == "dotnet":
+        return bool(args) and args[0] == "test"
+    if exe in ("mvn", "mvnw", "gradle", "gradlew"):
+        return any(a.split(":")[-1] in ("test", "verify", "check", "integration-test") for a in plain_args)
+    if exe in ("make", "just", "task"):
+        return any(a == "check" or test_named(a) for a in plain_args if "=" not in a)
+    if exe in INTERPRETERS:
+        if "-c" in args or "-e" in args or "-Command" in args:
+            return False
+        if exe == "node" and "--test" in args:
+            return True
+        script = next((a for a in plain_args if a.lower().endswith(SCRIPT_EXTS)), "")
+        return bool(script) and (test_named(re.split(r"[\\/]", script)[-1].rsplit(".", 1)[0]) or "--smoke" in args)
+    path = unquote(words[0])
+    if "*" in path:
+        return False
+    if re.search(r"[\\/]", path) or path.lower().endswith(SCRIPT_EXTS):
+        stem = re.split(r"[\\/]", path)[-1]
+        return test_named(stem.rsplit(".", 1)[0] if stem.lower().endswith(SCRIPT_EXTS) else stem)
+    return False
+
+
+def check_commands(command: str, powershell: bool = False) -> list[str]:
+    """The test and check commands inside one shell call, each with the folder change before it."""
+    out, cd = [], ""
+    for segment in split_command(command, powershell):
+        segment = re.sub(r"^(?:\$[\w:]+\s*=\s*|if\s+|then\s+|do\s+|else\s+|[({!]\s*)+", "", segment).rstrip(" )}{")
+        segment = re.sub(r"\s+\d?>+$", "", segment)
+        words = WORD_RE.findall(segment)
+        if not words:
+            continue
+        if words[0].lower() in CD_WORDS:
+            # a variable or a temporary worktree will not be there next time: the command is kept without it
+            cd = "" if re.search(r"\$|[\\/]worktrees[\\/]", " ".join(words)) else " ".join(words)
+            continue
+        if SCRATCH_RE.search(segment) or SCRATCH_RE.search(cd) or not is_check(words):
+            continue
+        if any("$" in w for w in words[1:]):  # built from shell variables: cannot be run as written
+            continue
+        clean = redact_command((cd + " && " if cd else "") + " ".join(words))
+        if clean and "\n" not in clean:
+            out.append(clean if len(clean) <= COMMAND_LIMIT else clean[:COMMAND_LIMIT - 4] + " ...")
+    return out
+
+
+def outcome_of(text: str, is_error: bool) -> str:
+    """What a tool result shows. 'passed' and 'failed' only when the output says so."""
+    text = text[-20000:]
+    if re.search(r"\b[1-9]\d* (?:failed|failing)\b|^# fail [1-9]|^FAILED \(|test result: FAILED|^--- FAIL:|^FAIL\s", text, re.M):
+        return "failed"
+    if is_error:
+        return "ended with an error"
+    if "running in background" in text[:200]:
+        return "running in background"
+    if re.search(r"\b[1-9]\d* (?:passed|passing)\b|^# pass [1-9]|test result: ok\b|^Ran \d+ tests?[\s\S]{0,200}^OK\b|^ok\s+\S+\s+[\d.]+s",
+                 text, re.M):
+        return "passed"
+    return "finished"
+
+
+def session_tag(cli_id: str) -> str:
+    return hashlib.sha1(cli_id.encode("utf-8")).hexdigest()[:8]
+
+
+def scan_transcript(lines, tag: str, found: dict, seen: set, progress: Progress | None = None) -> None:
+    """Add the test runs of one transcript (an iterable of byte lines) to found, a line at a time."""
+    pending: dict[str, list] = {}  # tool_use id -> the entries waiting for its result
+    for n, line in enumerate(lines):
+        if progress and not n % 200:
+            progress.check()
+        call = b'"tool_use"' in line and (b'"Bash"' in line or b'"PowerShell"' in line) and HINT_RE.search(line)
+        result = bool(pending) and b'"tool_result"' in line and any(
+            i.decode("utf-8", "replace") in pending for i in RESULT_ID_RE.findall(line))
+        if not (call or result):
+            continue
+        try:
+            data = json.loads(line)
+            content = data["message"]["content"]
+            blocks = [b for b in content if isinstance(b, dict)]
+        except (ValueError, KeyError, TypeError):
+            continue
+        when = str(data.get("timestamp") or "")
+        when = when[:16].replace("T", " ") if re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d", when) else ""
+        folder = data.get("cwd") if isinstance(data.get("cwd"), str) and data["cwd"].isprintable() else ""
+        folder = re.sub(r"[\\/]\.claude[\\/]worktrees[\\/].*$", "", folder)  # record the repository itself
+        for b in blocks:
+            if b.get("type") == "tool_use" and b.get("name") in ("Bash", "PowerShell") and data.get("type") == "assistant":
+                call_id, args = str(b.get("id")), b.get("input")
+                command = args.get("command") if isinstance(args, dict) else None
+                if call_id in seen or not isinstance(command, str):
+                    continue
+                for cmd in check_commands(command, b["name"] == "PowerShell"):
+                    seen.add(call_id)
+                    entry = found.setdefault((cmd, folder), {"cmd": cmd, "folder": folder, "seen": {}, "last": "",
+                                                             "result": "no result recorded"})
+                    entry["seen"][tag] = entry["seen"].get(tag, 0) + 1
+                    newest = when >= entry["last"]
+                    if newest:
+                        entry["last"], entry["result"] = when, "no result recorded"
+                    pending.setdefault(call_id, []).append((entry, when))
+            elif b.get("type") == "tool_result" and str(b.get("tool_use_id")) in pending:
+                body = b.get("content")
+                if isinstance(body, list):
+                    body = "\n".join(str(x.get("text", "")) for x in body if isinstance(x, dict))
+                body = str(body or "")
+                refused = bool(b.get("is_error")) and re.match(
+                    r"\s*(The user doesn't want|Permission to use|\[Request interrupted)", body)
+                for entry, ran in pending.pop(str(b["tool_use_id"])):
+                    if refused:  # never ran
+                        entry["seen"][tag] -= 1
+                        if not entry["seen"][tag]:
+                            del entry["seen"][tag]
+                    elif ran == entry["last"]:
+                        entry["result"] = outcome_of(body, bool(b.get("is_error")))
+
+
+def transcript_runs(transcripts: list[Path], progress: Progress | None = None, seen: set | None = None,
+                    found: dict | None = None) -> list[dict]:
+    """The test runs in these transcripts and their sub-agent logs."""
+    seen, found = set() if seen is None else seen, {} if found is None else found
+    for t in transcripts:
+        root = t.with_suffix("")
+        for f in [t] + (sorted(root.rglob("*.jsonl")) if root.is_dir() else []):
+            try:
+                with open(f, "rb") as fh:
+                    scan_transcript(fh, session_tag(t.stem), found, seen, progress)
+            except OSError:
+                continue
+    return [e for e in found.values() if e["seen"]]
+
+
+# words that pick which tests run or how they are printed, not which suite it is
+PICK_FLAGS = {"-k", "-t", "-g", "-run", "--grep", "--testNamePattern", "--test-name-pattern", "--testPathPattern",
+              "--testPathPatterns", "--deselect", "--reporter", "--test-reporter", "--tb", "--maxfail"}
+QUIET_FLAGS = {"-q", "-v", "-vv", "-x", "-s", "--verbose", "--quiet", "--silent", "--bail", "--runInBand", "--forceExit"}
+TEST_FILE_RE = re.compile(r"^(test[_-]).*?(\.\w+)$|^.*?([._](?:test|spec)\.\w+)$")
+
+
+def general_command(cmd: str) -> tuple[str, tuple]:
+    """(the command without the file and test selection, what tells its runner apart from others)."""
+    cd, sep, body = cmd.partition(" && ")
+    if not sep or cd.split(" ")[0].lower() not in CD_WORDS:
+        cd, body = "", cmd
+    words = WORD_RE.findall(body)
+    if body.endswith(" ..."):  # cut for length: the last word is only part of one
+        words = words[:-2]
+    while len(words) > 1 and (ENV_RE.match(words[0]) or words[0] in ("env", "time", "timeout") or words[0].isdigit()):
+        words = words[1:]
+    if not words:
+        return cmd, (cmd,)
+    exe = program_name(words[0])
+    # for an interpreter the first file is the program that runs, not a selection
+    script_next = "--test" not in words and (exe in INTERPRETERS or bool(re.fullmatch(r"python[\d.]*|py", exe)))
+    out, i, picking = [words[0]], 1, False
+    while i < len(words):
+        word = unquote(words[i])
+        flag = word.split("=", 1)[0]
+        i += 1
+        if word == "-m" and script_next:
+            script_next = False
+        elif flag in PICK_FLAGS or (flag == "-m" and "pytest" in map(program_name, out)) \
+                or (flag == "--filter" and exe == "dotnet") or (flag == "-p" and "discover" in out):
+            i += "=" not in word
+            continue
+        elif word in QUIET_FLAGS or (word in ("-I", "-B", "-u") and exe.startswith("py")):
+            continue
+        elif not word.startswith("-"):
+            name = re.split(r"[\\/]", word)[-1]
+            if picking:  # test classes or names given to a test file
+                continue
+            if script_next and name.lower().endswith(SCRIPT_EXTS):
+                script_next = False
+                m = TEST_FILE_RE.match(name)
+                if m:
+                    pattern = f"{m.group(1)}*{m.group(2)}" if m.group(1) else f"*{m.group(3)}"
+                    out.append(word[:len(word) - len(name)] + pattern)
+                    picking = True
+                    continue
+            elif "::" in word or "*" in word or name.lower().endswith(SCRIPT_EXTS + (".tsx", ".jsx", ".go", ".rb")) \
+                    or ("unittest" in out and re.fullmatch(r"test_\w+|\w+(\.\w+)+", word)):
+                continue
+        out.append(words[i - 1])
+    while out[-1] == "--":
+        out.pop()
+    general = (cd + " && " if cd else "") + " ".join(out)
+    plain_words = [w for w in out[1:] if not w.startswith("-") and not w.isdigit()]
+    program = program_name(out[0])
+    if re.fullmatch(r"python[\d.]*|py", program):
+        program = "python"
+    return general, (cd, program, *plain_words[:2])
+
+
+def without_missing_folder(entry: dict) -> dict:
+    """Drop a leading folder change into a copy of the project that has since been removed."""
+    cd, sep, body = entry["cmd"].partition(" && ")
+    words = WORD_RE.findall(cd)
+    if not sep or len(words) != 2 or words[0].lower() not in CD_WORDS or not os.path.isabs(entry["folder"]):
+        return entry
+    target = unquote(words[1])
+    if target.startswith(("/", "~", "-")) or not os.path.isdir(entry["folder"]) \
+            or os.path.isdir(os.path.join(entry["folder"], target)):
+        return entry
+    return {**entry, "cmd": body}
+
+
+def merge_commands(*groups: list[dict]) -> list[dict]:
+    """One entry per suite and folder: runs of single files or filtered tests are counted under the
+    general command, with a few examples. Each group is one view of history: runs add up inside a
+    group, and across groups the most seen for each session wins (the same history can come round
+    twice). Every runner gets a place before any runner gets a second one."""
+    def latest(e: dict) -> tuple:
+        return e["last"], e["result"] != "no result recorded"
+
+    def fold(into: dict, e: dict, count) -> None:
+        into["variants"].update(e["variants"])
+        for tag, n in e["seen"].items():
+            into["seen"][tag] = count(n, into["seen"].get(tag, 0))
+        if latest(e) > latest(into):
+            into["last"], into["result"] = e["last"], e["result"]
+
+    out: dict[tuple, dict] = {}
+    for group in groups:
+        own: dict[tuple, dict] = {}
+        for entry in group:
+            general, runner = general_command(entry["cmd"])
+            e = {**entry, "seen": dict(entry["seen"]), "cmd": general, "runner": (runner, entry["folder"]),
+                 "variants": dict.fromkeys([entry["cmd"], *entry.get("examples", ())])}
+            key = (general, entry["folder"])
+            if key in own:
+                fold(own[key], e, lambda x, y: x + y)
+            else:
+                own[key] = e
+        for key, e in own.items():
+            if key in out:
+                fold(out[key], e, max)
+            else:
+                out[key] = e
+
+    def score(e: dict) -> float:  # frequency and recency; does not depend on what else is in the list
+        try:
+            day = dt.date.fromisoformat(e["last"][:10]).toordinal()
+        except ValueError:
+            day = 0
+        return day + 10 * math.log2(1 + sum(e["seen"].values()))
+
+    def order(e: dict) -> tuple:
+        return -score(e), e["cmd"], e["folder"]
+    first, extra, runners = [], [], set()
+    for e in sorted(out.values(), key=order):
+        (extra if e["runner"] in runners else first).append(e)
+        runners.add(e["runner"])
+    kept = []
+    for e in sorted((first + extra)[:RECORD_LIMIT], key=order):
+        general, variants = e["cmd"], list(e.pop("variants"))
+        del e["runner"]
+        if len(variants) == 1:  # only ever run one way: show exactly that
+            e["cmd"], e["examples"] = variants[0], []
+        else:
+            e["examples"] = [v for v in variants if v != general][:3]
+        kept.append(e)
+    return kept
+
+
+def project_tests(folder: Path | None) -> tuple[list[str], list[str]]:
+    """(suites, CI workflows) seen in a project folder, looking a few levels down."""
+    suites: list[str] = []
+    ci: list[str] = []
+    if folder is None or not folder.is_absolute() or too_broad(folder) or not folder.is_dir():
+        return suites, ci
+    folder = long_path(folder)
+    stack, visited = [(folder, "", 0, "")], 0
+    counts: dict[str, int] = {}
+    while stack and visited < PROJECT_DIR_LIMIT:
+        here, rel, depth, suite = stack.pop()
+        visited += 1
+        try:
+            entries = sorted(os.scandir(here), key=lambda e: e.name)
+        except OSError:
+            continue
+        for e in entries:
+            name, path = e.name, f"{rel}{e.name}"
+            try:
+                if e.is_symlink():
+                    continue
+                if e.is_dir():
+                    low = name.lower()
+                    if low == ".github":
+                        stack.append((Path(e.path) / "workflows", path + "/workflows/", PROJECT_DEPTH, ""))
+                    elif low not in PROJECT_PRUNE and depth < PROJECT_DEPTH and (not name.startswith(".")):
+                        inside = suite or (path if low in ("tests", "test", "__tests__", "spec", "e2e") else "")
+                        stack.append((Path(e.path), path + "/", depth + 1, inside))
+                    continue
+                if suite and name.lower().endswith(SCRIPT_EXTS + (".tsx", ".jsx", ".go", ".rs", ".rb", ".java", ".cs", ".php")) \
+                        and name != "__init__.py":
+                    counts[suite] = counts.get(suite, 0) + 1
+                if name == "package.json" and e.stat().st_size < CHUNK:
+                    scripts = json.loads(Path(e.path).read_text(encoding="utf-8-sig", errors="replace")).get("scripts")
+                    for key, value in (scripts.items() if isinstance(scripts, dict) else ()):
+                        if check_script(key) and isinstance(value, str):
+                            clean = redact_command(" ".join(value.split()))
+                            if clean:
+                                suites.append(f"{path}: script `{key}` = `{clean[:120]}`")
+                elif re.match(r"(pytest\.ini|tox\.ini|noxfile\.py|conftest\.py|\.rspec|phpunit\.xml(\.dist)?|\.mocharc(\.\w+)?"
+                              r"|(vitest|jest|playwright|cypress)\.config\.\w+)$", name):
+                    suites.append(f"config file {path}")
+                elif name == "pyproject.toml":
+                    with open(e.path, "rb") as fh:
+                        if b"[tool.pytest" in fh.read(1 << 16):
+                            suites.append(f"pytest settings in {path}")
+                elif rel.endswith(".github/workflows/") and name.endswith((".yml", ".yaml")) or (
+                        not rel and name in (".gitlab-ci.yml", "azure-pipelines.yml")):
+                    text = Path(e.path).read_text(encoding="utf-8", errors="replace")[:1 << 18]
+                    runs = []
+                    for line in text.splitlines():
+                        cmd = re.sub(r"^\s*(?:-\s+)?(?:run:|script:)?\s*(?:-\s+)?", "", line).strip()
+                        runs += check_commands(cmd) if cmd and not cmd.startswith(("name:", "#")) else []
+                    if runs:
+                        ci.append(f"{path} runs " + ", ".join(f"`{c}`" for c in list(dict.fromkeys(runs))[:6]))
+            except (OSError, ValueError, AttributeError):
+                continue
+    suites += [f"test folder {d}/ ({n} file(s))" for d, n in counts.items()]
+    return sorted(suites)[:40], sorted(ci)[:10]
+
+
+def render_block(record: dict, date: str) -> str:
+    lines = [BEGIN_MARK, "# Testing record", "",
+             f"Generated by Claude Handoff from session history on {date}.",
+             "These were in routine use. Run the relevant ones before calling work done, extend them with each",
+             "feature, and confirm a command still exists before relying on it."]
+    for head, items in (("Suites found in the project folder", record["suites"]), ("CI", record["ci"])):
+        if items:
+            lines += ["", f"## {head}"] + [f"- {x}" for x in items]
+    if record["commands"]:
+        lines += ["", "## Commands used"]
+        for e in record["commands"]:
+            seen = " ".join(f"{t}x{n}" for t, n in sorted(e["seen"].items()))
+            lines += [f"- `{e['cmd']}`", f"  in `{e['folder']}`; runs: {sum(e['seen'].values())}; "
+                      f"last: {e['last'] or 'unknown'}; {e['result']}; seen: {seen}"]
+            lines += [f"  e.g. `{x}`" for x in e.get("examples", ())]
+    return "\n".join(lines + [END_MARK])
+
+
+def parse_note(text: str) -> tuple[dict, str, str]:
+    """(what the generated block holds, the text before it, the text after it)."""
+    record = {"commands": [], "suites": [], "ci": []}
+    start = end = -1
+    begins = [m.start() for m in re.finditer(rf"^{BEGIN_MARK}[ \t]*$", text, re.M)]
+    for m in re.finditer(rf"^{END_MARK}[ \t]*$", text, re.M):
+        if any(b < m.start() for b in begins):
+            start, end = max(b for b in begins if b < m.start()), m.start()
+            break
+    if start < 0:
+        return record, text, ""
+    section, cmd = "", None
+    for line in text[start:end].splitlines():
+        if line.startswith("## "):
+            section = {"## Suites found in the project folder": "suites", "## CI": "ci",
+                       "## Commands used": "commands"}.get(line, "")
+        elif section in ("suites", "ci") and line.startswith("- "):
+            record[section].append(line[2:])
+        elif section == "commands":
+            m = re.match(r"  e\.g\. `(.*)`$", line)
+            if m:
+                if record["commands"]:
+                    record["commands"][-1]["examples"].append(m.group(1))
+                continue
+            m = re.match(r"- `(.*)`$", line)
+            if m:
+                cmd = m.group(1)
+                continue
+            m = re.match(r"  in `(.*)`; runs: \d+; last: ([\d :-]+|unknown); ([a-z ]+); "
+                         r"seen: ([0-9a-f]{8}x\d+(?: [0-9a-f]{8}x\d+)*)$", line)
+            if m and cmd:
+                record["commands"].append({"cmd": cmd, "folder": m.group(1), "examples": [],
+                                           "last": "" if m.group(2) == "unknown" else m.group(2), "result": m.group(3),
+                                           "seen": {t: int(n) for t, n in (x.split("x") for x in m.group(4).split())}})
+                cmd = None
+    return record, text[:start], text[end + len(END_MARK):]
+
+
+def clean_record(data) -> dict:
+    """A record read from a zip: only well-formed, single-line, secret-free values are kept."""
+    def line(v, limit: int = 400) -> bool:
+        return isinstance(v, str) and 0 < len(v) <= limit and v.isprintable() and "<!--" not in v
+    data = data if isinstance(data, dict) else {}
+    out = {"commands": [], "suites": [], "ci": []}
+    for key in ("suites", "ci"):
+        out[key] = [v for v in (data.get(key) or []) if line(v, 900) and redact_command(v) == v][:40]
+    for e in data.get("commands") or []:
+        try:
+            cmd = redact_command(e["cmd"]) if line(e["cmd"], COMMAND_LIMIT) else None
+            seen = {t: int(n) for t, n in e["seen"].items() if re.fullmatch(r"[0-9a-f]{8}", t) and int(n) > 0}
+            if cmd and seen and (e["folder"] == "" or line(e["folder"])):
+                examples = [redact_command(x) for x in (e.get("examples") or [])[:3] if line(x, COMMAND_LIMIT)]
+                out["commands"].append({"cmd": cmd, "folder": e["folder"], "seen": seen,
+                                        "examples": [x for x in examples if x], "result": e["result"]
+                                        if e["result"] in RESULTS else "finished", "last": e["last"]
+                                        if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", str(e["last"])) else ""})
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return out
+
+
+def remap_text(text: str, pm: PathMap) -> str:
+    """Rewrite folders from the other PC wherever they appear inside a command."""
+    if pm.identity:
+        return text
+    pairs = []
+    for old, new, nocase in pm.rules:
+        pairs.append((old, new, nocase))
+        if "\\" in old:
+            pairs.append((old.replace("\\", "/"), new.replace("\\", "/"), nocase))
+    done: list[str] = []
+
+    def hold(new: str) -> str:  # held aside so that a later rule cannot rewrite it again
+        done.append(new)
+        return f"\x00{len(done) - 1}\x00"
+    for old, new, nocase in pairs:
+        text = re.sub(re.escape(old) + r"(?=$|[\\/\s\"';&|`)])", lambda _m: hold(new), text,
+                      flags=re.I if nocase else 0)
+    return re.sub("\x00(\\d+)\x00", lambda m: done[int(m.group(1))], text)
+
+
+def remap_record(record: dict, pm: PathMap) -> dict:
+    return {**record, "commands": [{**e, "cmd": remap_text(e["cmd"], pm), "folder": pm.map(e["folder"]),
+                                    "examples": [remap_text(x, pm) for x in e.get("examples", ())]}
+                                   for e in record["commands"]]}
+
+
+def memory_home(projects: Path, config_dir: Path, folder: str) -> tuple[Path, bool]:
+    """Where Claude keeps memory for a folder on this PC, and whether the settings chose it."""
+    override = settings_memory_dir(Path(plain(config_dir)), folder)
+    if override:
+        return long_path(override), True
+    root = git_root(Path(folder)) if os.path.isabs(folder) else None
+    return projects / encode_project_dir(str(root) if root else folder) / "memory", False
+
+
+def project_folder(cwd: str) -> Path | None:
+    """The folder whose tests belong with a working folder: its repository, if it has one."""
+    if not cwd or not os.path.isabs(cwd):
+        return None
+    return git_root(Path(cwd)) or Path(cwd)
+
+
+def folder_name(folder) -> str:
+    return (path_parts(str(folder)) or ["(unknown folder)"])[-1]
+
+
+def write_record(journal: Journal, mem_dir: Path, records: list[dict], folder: Path | None,
+                 notes: list[str], log) -> bool:
+    """Merge records into the project's testing note and point MEMORY.md at it. True if there is one.
+
+    notes are testing notes brought from another PC. Lines outside the generated block are kept,
+    and nothing is written when only the date would change."""
+    path = mem_dir / RECORD_NAME
+    old = path.read_bytes().decode("utf-8", "surrogateescape").replace("\r\n", "\n") if path.is_file() else ""
+    have, before, after = parse_note(old)
+    incoming = [parse_note(n) for n in notes]
+    records = [clean_record(r) for r, _, _ in incoming] + records
+    local_suites, local_ci = project_tests(folder)
+    record = {"commands": merge_commands(have["commands"], *[r["commands"] for r in records])}
+    for key, local in (("suites", local_suites), ("ci", local_ci)):
+        record[key] = local or list(dict.fromkeys(x for r in records for x in r[key])) or have[key]
+    name = folder_name(folder or mem_dir.parent)
+    if not any(record.values()):
+        log(f"  testing record for {name}: no tests or checks found, nothing written")
+        return path.is_file()
+    if not old:
+        before = ("---\nname: testing-handoff\ndescription: Test suites and check commands this project relies on, "
+                  "and how they last went\nmetadata:\n  type: project\n---\n\n")
+        after = "\n"
+    elif before == old:  # no generated block yet
+        before, after = old.rstrip("\n") + "\n\n", "\n"
+    block = render_block(record, dt.date.today().isoformat())
+    text = before + block + after
+    known = {x.strip() for x in text.splitlines()}
+    for _, pre, post in incoming:  # what a person or Claude added on the other PC
+        pre = re.sub(r"\A---\n.*?\n---\n", "", pre, flags=re.S)
+        extra = [x for x in (pre + "\n" + post).splitlines() if x.strip() and x.strip() not in known]
+        if extra:
+            text = text.rstrip("\n") + "\n\n" + "\n".join(extra) + "\n"
+            known.update(x.strip() for x in extra)
+
+    def undated(t: str) -> str:
+        return re.sub(r"(from session history on )\d{4}-\d\d-\d\d", r"\1", t)
+    verb = "would be " if journal.dry_run else ""
+    if undated(text) != undated(old):
+        if path.is_file() and b"\r\n" in path.read_bytes():
+            text = text.replace("\n", "\r\n")
+        journal.write(path, text.encode("utf-8", "surrogateescape"), "testing record")
+        log(f"  testing record for {name}: {len(record['commands'])} command(s), {len(record['suites'])} suite line(s) "
+            f"{verb}saved to memory")
+    else:
+        log(f"  testing record for {name}: already up to date")
+    index = mem_dir / "MEMORY.md"
+    listed = index.read_bytes() if index.is_file() else b""
+    if f"({RECORD_NAME})".encode() not in listed:
+        line = RECORD_LINE.encode("utf-8")
+        journal.write(index, merge_memory_index(listed, line) if listed else line + b"\n", "testing record")
+    return True
+
+
+def session_record(sessions: list[Session], progress: Progress | None = None) -> dict:
+    """The testing record of conversations that share a project."""
+    commands = transcript_runs([t for s in sessions for t in s.all_transcripts], progress)
+    commands = [without_missing_folder(e) for e in commands]
+    folder = project_folder(sessions[0].cwd)
+    suites, ci = project_tests(folder)
+    return {"commands": merge_commands(commands), "suites": suites, "ci": ci}
+
+
+def save_testing(sessions: list[Session], journal: Journal, log, progress: Progress | None = None) -> bool:
+    """After a copy on this PC: keep the testing record in the shared project memory.
+    A failure here is logged and never fails the copy."""
+    groups: dict[Path, list[Session]] = {}
+    found = False
+    for s in sessions:
+        if s.transcript is None:
+            continue
+        try:
+            projects = s.transcript.parent.parent
+            mem_dir, _ = memory_home(projects, Path(plain(projects)).parent, s.cwd or str(s.transcript.parent))
+            groups.setdefault(mem_dir, []).append(s)
+        except (ValueError, OSError) as exc:
+            log(f"  testing record for {s.title}: not made ({exc})")
+    for mem_dir, group in groups.items():
+        name = folder_name(project_folder(group[0].cwd) or group[0].cwd)
+        if progress:
+            progress.item = f"Looking for the tests run in {name}"
+        try:
+            record = session_record(group, progress)
+            found |= write_record(journal, mem_dir, [record], project_folder(group[0].cwd), [], log)
+        except Cancelled:
+            raise
+        except Exception as exc:  # never at the cost of the move itself
+            log(f"  testing record for {name}: not made ({exc})")
+            log_exception("testing record", exc)
+    return found
+
+
 # -------------------------------------------------------------------- export
 
 WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -1564,6 +2286,32 @@ def export_bundle(sessions: list[Session], dest, *, include_extras: bool = True,
                 log(f"EXPORTED  {s.title}")
             if not out_sessions:
                 raise ValueError("None of the chosen conversations could be read.")
+            testing: list[dict] = []
+            if include_memory:
+                exported = {s["sessionId"] for s in out_sessions}
+                grouped: dict[str, list[Session]] = {}
+                for s in ordered:
+                    if s.session_id in exported and s.cwd:
+                        grouped.setdefault(str(project_folder(s.cwd) or s.cwd), []).append(s)
+                for root, group in grouped.items():
+                    progress.item = f"Looking for the tests run in {folder_name(root)}"
+                    try:
+                        record = session_record(group, progress)
+                    except Cancelled:
+                        raise
+                    except Exception as exc:  # never at the cost of the export itself
+                        log(f"  testing record for {folder_name(root)}: not made ({exc})")
+                        log_exception("testing record", exc)
+                        continue
+                    if not any(record.values()):
+                        log(f"  testing record for {folder_name(root)}: no tests or checks found")
+                        continue
+                    name = f"testing/{len(testing)}.json"
+                    add(name, encode(record))
+                    cwds = list(dict.fromkeys(s.cwd for s in group))
+                    testing.append({"cwd": root, "cwds": cwds, "name": name})
+                    log(f"  testing record for {folder_name(root)}: {len(record['commands'])} command(s), "
+                        f"{len(record['suites'])} suite line(s) added to the zip")
             projects_seen = 0
             for g in groups:
                 if g["scope"] == "user":
@@ -1589,6 +2337,8 @@ def export_bundle(sessions: list[Session], dest, *, include_extras: bool = True,
                         "platform": sys.platform, "home": str(Path.home()),
                         "sessions": out_sessions, "memory": memory, "context": context,
                         "externalImports": outside, "plugins": plugins, "files": files}
+            if include_memory:
+                manifest["testing"] = testing
             zf.writestr(MANIFEST_NAME, json.dumps(manifest, indent=1))
             zf.close()
             disk.flush()
@@ -1630,6 +2380,7 @@ class Bundle:
         self.sessions: list[dict] = manifest.get("sessions") or []
         self.memory: list[dict] = manifest.get("memory") or []
         self.context: list[dict] = manifest.get("context") or []
+        self.testing: list[dict] | None = manifest.get("testing")  # None: a zip from before 2.6
 
         def names(key: str) -> list[str]:
             value = manifest.get(key)
@@ -1673,6 +2424,11 @@ class Bundle:
                 raise ValueError("The zip contains an invalid memory entry.")
             for rel in m["files"]:
                 need(f"{m['prefix']}/{rel}")
+        for r in self.testing or []:
+            if not (re.match(r"^testing/\d+\.json$", r["name"]) and isinstance(r["cwd"], str)
+                    and all(isinstance(c, str) for c in r["cwds"]) and r["cwds"]):
+                raise ValueError("The zip contains an invalid testing record entry.")
+            need(r["name"])
         for c in self.context:
             scope = c["scope"]
             if not re.match(r"^context/user$" if scope == "user" else r"^context/project/\d+$", c["prefix"]):
@@ -1738,6 +2494,7 @@ class Bundle:
         if include_memory:
             total += sum(self.files[f"{m['prefix']}/{rel}"]["size"]
                          for m in self.memory + self.context for rel in m["files"])
+            total += sum(self.files[r["name"]]["size"] for r in self.testing or [])
         return total
 
     def folders(self, session_ids=None) -> list[str]:
@@ -1807,7 +2564,7 @@ def import_bundle(bundle: Bundle, session_ids, targets: list[Account], folder_ma
     local = index_transcripts(projects_dirs)
     pm = PathMap(folder_map)
     would = "WOULD " if dry_run else ""
-    done, used_cwds, handoff = 0, set(), False
+    done, used_cwds, handoff, tested, imported = 0, set(), False, False, []
     wanted = [s for s in bundle.sessions if session_ids is None or s["sessionId"] in session_ids]
     total = bundle.size_of({s["sessionId"] for s in wanted}, include_memory)
     if not dry_run:
@@ -1831,11 +2588,12 @@ def import_bundle(bundle: Bundle, session_ids, targets: list[Account], folder_ma
                 continue
             used_cwds.update([sess["cwd"]] + [t["cwd"] for t in sess["transcripts"]])
             done += 1
+            imported.append(sess)
             log(f"{would}IMPORT{'' if dry_run else 'ED'}  {title}" + "".join(f"\n            - {n}" for n in notes))
         if include_memory:
             progress.item = "Memory, instructions and skills"
-            handoff = _import_learned(bundle, used_cwds, pm, projects, long_path(Path(projects_dirs[0]).parent),
-                                      journal, log)
+            handoff, tested = _import_learned(bundle, imported, used_cwds, pm, projects,
+                                              long_path(Path(projects_dirs[0]).parent), journal, log)
     except Cancelled:
         log(f"Stopped after {done} conversation(s). Use Undo last change to remove what was imported so far.")
         raise
@@ -1843,8 +2601,8 @@ def import_bundle(bundle: Bundle, session_ids, targets: list[Account], folder_ma
         bundle.progress = None
         journal.commit(log)
     log(f"{'Would import' if dry_run else 'Imported'} {done} conversation(s) into {short_name(targets[0], load_names())}.")
-    if handoff and not dry_run:
-        log('Start the new session with: "Read HANDOFF.md and your memory first, then continue."')
+    if (handoff or tested) and not dry_run:
+        log(f'Start the new session with: "{START_PROMPT}"')
     return done
 
 
@@ -1943,20 +2701,17 @@ def _import_one(bundle: Bundle, sess: dict, targets: list[Account], pm: PathMap,
     return notes
 
 
-def _import_learned(bundle: Bundle, used_cwds: set, pm: PathMap, projects: Path, config_dir: Path,
-                    journal: Journal, log) -> bool:
-    """Project memory, then instructions, skills and the rest. True if a HANDOFF.md came across."""
+def _import_learned(bundle: Bundle, imported: list, used_cwds: set, pm: PathMap, projects: Path,
+                    config_dir: Path, journal: Journal, log) -> tuple[bool, bool]:
+    """Project memory, then instructions, skills and the rest, then the testing record.
+    Returns (a HANDOFF.md came across, there is a testing record)."""
     handoff = False
+    testing: dict[Path, dict] = {}  # memory folder -> what goes into its testing note
+
+    def record_for(mem_dir: Path, folder: str) -> dict:
+        return testing.setdefault(mem_dir, {"records": [], "notes": [], "folder": folder})
     def used(entry: dict) -> bool:
         return entry["cwd"] in used_cwds or entry.get("for") in used_cwds
-
-    def memory_home(folder: str) -> tuple[Path, bool]:
-        """Where Claude keeps memory for a folder here, and whether the settings chose it."""
-        override = settings_memory_dir(Path(plain(config_dir)), folder)
-        if override:
-            return long_path(override), True
-        root = git_root(Path(folder)) if os.path.isabs(folder) else None
-        return projects / encode_project_dir(str(root) if root else folder) / "memory", False
 
     for m in bundle.memory:
         if not used(m):
@@ -1964,7 +2719,7 @@ def _import_learned(bundle: Bundle, used_cwds: set, pm: PathMap, projects: Path,
         new = mapped_folder(pm, m["cwd"], m.get("for"))
         name = (path_parts(new or m["cwd"]) or ["?"])[-1]
         try:
-            mem_dir, chosen = memory_home(new) if new else (None, False)
+            mem_dir, chosen = memory_home(projects, config_dir, new) if new else (None, False)
         except ValueError:
             mem_dir = None
         if mem_dir is None:
@@ -1975,8 +2730,13 @@ def _import_learned(bundle: Bundle, used_cwds: set, pm: PathMap, projects: Path,
             parts = rel.split("/")
             if any(left_out_reason(p, i < len(parts) - 1) for i, p in enumerate(parts)) or (chosen and not rel.endswith(".md")):
                 log(f"  memory for {name}: left out {rel} (not a file that is imported)")
-            else:
-                items.append((f"{m['prefix']}/{rel}", mem_dir / rel, "memory", mem_dir))
+                continue
+            if rel == RECORD_NAME:  # merged by command below, not replaced as a whole
+                note = bundle.read(f"{m['prefix']}/{rel}").decode("utf-8", "replace").replace("\r\n", "\n")
+                if BEGIN_MARK in note:
+                    record_for(mem_dir, new)["notes"].append(remap_text(note, pm))
+                    continue
+            items.append((f"{m['prefix']}/{rel}", mem_dir / rel, "memory", mem_dir))
         _place(bundle, items, f"memory for {name}", "project memory", journal, log)
 
     for c in bundle.context:
@@ -2010,7 +2770,70 @@ def _import_learned(bundle: Bundle, used_cwds: set, pm: PathMap, projects: Path,
         log(f"  Plugins used on the other PC and not installed here (install them in Claude): {', '.join(missing)}")
     for path in bundle.external_imports:
         log(f"  Move by hand if this PC lacks it (imported with @ from outside the project): {path}")
-    return handoff
+
+    def moved(cwd: str, first: str) -> tuple[Path, str] | None:
+        new = mapped_folder(pm, cwd, first)
+        if not new or not os.path.isabs(new):
+            return None
+        return memory_home(projects, config_dir, new)[0], new
+
+    try:
+        entries = bundle.testing
+        if entries is None:  # a zip from before 2.6: make the record from its transcripts
+            entries = _testing_from_zip(bundle, imported)
+        for r in entries:
+            if not set(r["cwds"]) & used_cwds:
+                continue
+            first = next(c for c in r["cwds"] if c in used_cwds)
+            where = moved(r["cwd"], first) or moved(first, first)
+            if not where:
+                continue
+            data = r.get("record") or json.loads(bundle.read(r["name"]))
+            paths = PathMap({**{old: new for old, new, _ in pm.rules}, r["cwd"]: where[1]})
+            record_for(*where)["records"].append(remap_record(clean_record(data), paths))
+    except Cancelled:
+        raise
+    except Exception as exc:  # never at the cost of the import itself
+        log(f"  testing record: not read from the zip ({exc})")
+        log_exception("testing record", exc)
+    tested = False
+    for mem_dir, item in testing.items():
+        try:
+            folder = project_folder(item["folder"])
+            tested |= write_record(journal, mem_dir, item["records"], folder, item["notes"], log)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            log(f"  testing record for {folder_name(item['folder'])}: not made ({exc})")
+            log_exception("testing record", exc)
+    if not testing:
+        log("  testing record: none for these conversations")
+    return handoff, tested
+
+
+def _testing_from_zip(bundle: Bundle, imported: list) -> list[dict]:
+    """Testing records worked out from the transcripts inside a zip that carries none."""
+    def lines(name: str):
+        for block in whole_lines(bundle.stream(name, counted=False)):
+            yield from block.split(b"\n")
+
+    groups: dict[str, list] = {}
+    for sess in imported:
+        groups.setdefault(sess["cwd"], []).append(sess)
+    out = []
+    for cwd, sessions in groups.items():
+        found: dict = {}
+        seen: set = set()
+        for sess in sessions:
+            for t in sess["transcripts"]:
+                names = [t["file"]] + [f"sessions/{sess['sessionId']}/{t['cliId']}/{rel}"
+                                       for rel in t["sidecar"] if rel.endswith(".jsonl")]
+                for name in names:
+                    scan_transcript(lines(name), session_tag(t["cliId"]), found, seen, bundle.progress)
+        commands = merge_commands([e for e in found.values() if e["seen"]])
+        if commands:
+            out.append({"cwd": cwd, "cwds": [cwd], "record": {"commands": commands, "suites": [], "ci": []}})
+    return out
 
 
 def side_copy(dest: Path, digest: str) -> tuple[Path, bool]:
@@ -2344,6 +3167,14 @@ def print_bundle(bundle: Bundle, projects_dirs: list[Path]) -> None:
         print("Plugins installed on that PC (names only): " + ", ".join(bundle.plugins))
     for path in bundle.external_imports:
         print(f"Not in the zip, move by hand: {path}")
+    if bundle.testing is None:
+        print("Testing record: not in this zip (made before 2.6); it is worked out from the transcripts at import")
+    elif not bundle.testing:
+        print("Testing record: none in this zip")
+    for r in bundle.testing or []:
+        record = clean_record(json.loads(bundle.read(r["name"])))
+        print(f"Testing record for {r['cwd']}: {len(record['commands'])} command(s), "
+              f"{len(record['suites'])} suite line(s), {len(record['ci'])} CI workflow(s)")
     print("Folders (original -> suggested on this PC):")
     for cwd in bundle.folders():
         new = suggest_folder(cwd, m.get("home"))
@@ -2363,6 +3194,15 @@ def run_cli(args) -> int:
         print_bundle(Bundle(args.inspect), projects_dirs)
         return 0
     accounts, names = scan(find_data_roots(args.data_root), projects_dirs), load_names()
+
+    if args.testing_report:
+        picked = [s for s in pick_sessions([s for a in accounts for s in a.sessions], args.testing_report) if s.transcript]
+        if not picked:
+            raise SystemExit("No matching conversation with a transcript.")
+        record = session_record(picked[:1])
+        print(render_block(record, dt.date.today().isoformat()) if any(record.values()) else
+              "No tests or checks found for this conversation.")
+        return 0
 
     if args.export:
         sources = resolve_accounts(accounts, names, args.source or "all")
@@ -2407,7 +3247,8 @@ def run_cli(args) -> int:
             picked = pick_sessions(src.sessions, args.copy)
         if not picked:
             raise SystemExit("No matching session to copy.")
-        copy_sessions(picked, src, dst, use_target_connectors=not args.keep_connectors, dry_run=args.dry_run)
+        copy_sessions(picked, src, dst, use_target_connectors=not args.keep_connectors, dry_run=args.dry_run,
+                      include_memory=not args.no_memory)
         return 0
 
     for a in accounts:
@@ -2783,16 +3624,24 @@ def run_gui(args, smoke: bool = False) -> int:
                         "(tray icon > Quit), otherwise it will not show the new sessions and may overwrite them.")
             if not messagebox.askokcancel("Confirm copy", msg, parent=self, icon="warning" if (newer or dst.signed_in or dst.leftover) else "question"):
                 return
-            try:
-                n = copy_sessions(picked, src, dst, use_target_connectors=self.connectors.get(), log=self.log)
-            except Exception as exc:  # show the failure rather than dying silently
-                messagebox.showerror("Copy failed", str(exc), parent=self)
-                self.log(f"ERROR: {exc}")
-                return
-            self.rescan()
-            if n:
-                self.log("Next: in Claude, sign out and sign in with the target account (or restart Claude if it is "
-                         "already on that account). The conversations appear in the Code tab sidebar.")
+            connectors = self.connectors.get()
+
+            def work(progress: Progress, log):
+                progress.begin("Copying conversations")
+                return copy_sessions(picked, src, dst, use_target_connectors=connectors, log=log, progress=progress)
+
+            def done(outcome: dict) -> None:
+                self.rescan()
+                if "error" in outcome:
+                    messagebox.showerror("Copy failed", explain_error(outcome["error"]), parent=self)
+                    self.log(f"ERROR: {outcome['error']}")
+                elif outcome.get("cancelled"):
+                    self.log("Copy stopped. Undo last change removes what was copied before that.")
+                elif outcome.get("value"):
+                    self.log("Next: in Claude, sign out and sign in with the target account (or restart Claude if it is "
+                             "already on that account). The conversations appear in the Code tab sidebar.")
+
+            self.run_task(self, "Copying conversations", work, done)
 
         def export(self) -> None:
             src = self.current(self.src_box)
@@ -3332,7 +4181,8 @@ def main() -> int:
     p.add_argument("--map", action="append", metavar="OLD=NEW", help="for --import: folder on the original PC = folder on this PC (repeatable)")
     p.add_argument("--on-conflict", choices=list(POLICIES), default="newest", help="for --import: what to do with conversations already on this PC")
     p.add_argument("--no-extras", action="store_true", help="for --export: leave out sub-agent logs and saved tool outputs")
-    p.add_argument("--no-memory", action="store_true", help="for --export / --import: leave out memory, instructions and skills")
+    p.add_argument("--no-memory", action="store_true", help="for --export / --import: leave out memory, instructions and skills; for --copy: no testing record")
+    p.add_argument("--testing-report", metavar="ID", help="print the testing record of a conversation; writes nothing")
     p.add_argument("--keep-connectors", action="store_true", help="keep the original account's connector list in copied records")
     p.add_argument("--dry-run", action="store_true", help="show what --copy or --import would do without writing anything")
     p.add_argument("--undo", action="store_true", help="reverse the most recent copy or import")
@@ -3346,7 +4196,7 @@ def main() -> int:
     args = p.parse_args()
     adopt_old_settings()
     setup_diagnostics()
-    if args.list or args.copy or args.undo or args.export or args.import_zip or args.inspect:
+    if args.list or args.copy or args.undo or args.export or args.import_zip or args.inspect or args.testing_report:
         try:
             return run_cli(args)
         except ValueError as exc:

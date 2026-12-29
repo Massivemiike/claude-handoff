@@ -1,4 +1,4 @@
-# Claude Handoff 2.5: technical notes
+# Claude Handoff 2.6: technical notes
 
 Moves Claude desktop app **Code tab** conversations between accounts on one PC, and
 between PCs through a zip file. For a quick start see the [README](../README.md); for
@@ -63,9 +63,10 @@ sessions/<sessionId>/<cliId>/...         sub-agent logs and tool outputs (option
 memory/<n>/...                           project memory (optional)
 context/user/...                         your own instructions, skills and so on (optional)
 context/project/<n>/...                  the same kind of files from inside each project (optional)
+testing/<n>.json                         testing record of each project (optional)
 ```
 
-The last three are what Claude learned or was told. `--no-memory`, or unticking the box, leaves
+The last four are what Claude learned or was told. `--no-memory`, or unticking the box, leaves
 them all out. `CLAUDE_CONFIG_DIR` is honoured in place of `~/.claude`.
 
 | Where | What is taken |
@@ -114,6 +115,31 @@ zip can hold private notes, so treat it as private.
    would be loaded twice, so yours is kept and the log names it.
 
 A move goes to one account at a time.
+
+## The testing record
+
+`testing-handoff.md` in the project's memory folder, with one line in `MEMORY.md`. A copy between
+accounts writes it directly; an export puts it in the zip without changing the exporting PC; an
+import places it with folders remapped (for a zip made before 2.6, it is worked out from the
+zip's transcripts).
+
+- **From transcripts** (sub-agent logs included): Bash and PowerShell calls that run a test,
+  lint, type check or build tool, or a script named like a test. Only the program being run
+  counts, not words in a commit message or a search. Commands built from shell variables and
+  scratch-folder checks are left out. For each: folder, runs, last run, and last result
+  (`passed` or `failed` only where the output says so).
+  Single-file and filtered runs are counted under one general command per runner and folder,
+  with up to three examples; every runner gets a place before any gets a second.
+- **From the project folder:** test-like `package.json` scripts, test settings files, test
+  folders with file counts and CI workflows that run tests.
+- **Secrets:** values that look like secrets are masked, and a command that cannot be made safe
+  is left out. This is pattern matching, so treat the note as private like the rest.
+- **Merging:** by command and folder, keeping the highest run count per conversation, so
+  repeating a move changes nothing. At most 40 commands. Lines added outside the generated block
+  are kept; edits inside it are replaced.
+- Test files are not in the zip; they travel with the project (git or a folder copy). If no tests
+  are found nothing is written, and a failure here is logged without stopping the move. **Undo
+  last change** removes it like any other file. `--no-memory` leaves it out.
 
 Conflict choices when a conversation is already on the PC: keep the newer one (default),
 never replace, always replace, or import as a separate copy with new ids.
@@ -202,6 +228,7 @@ python claude_handoff.py --list
 python claude_handoff.py --copy latest --from current --to Personal [--dry-run]
 python claude_handoff.py --export out.zip [--from Work] [--sessions latest|all|ID,ID] [--no-extras] [--no-memory]
 python claude_handoff.py --inspect out.zip
+python claude_handoff.py --testing-report SESSION_ID    # print the testing record; writes nothing
 python claude_handoff.py --import out.zip --to Work [--map "OLD=NEW"] [--on-conflict newest|skip|replace|copy] [--dry-run]
 python claude_handoff.py --undo
 ```
