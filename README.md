@@ -1,7 +1,7 @@
 <h1 align="center">Claude Handoff</h1>
 
 <p align="center">
-  <b>Pick up a Claude Code desktop conversation on another account or another PC, right where you left it.</b>
+  <b>Pick up a Claude Code desktop conversation on another account or another PC, along with what Claude learned while working on it.</b>
 </p>
 
 <p align="center">
@@ -24,6 +24,15 @@ Claude Handoff moves them, one account at a time:
 - **Between PCs.** Export to a zip, carry it over, import it. Folder paths are rewritten
   so each conversation opens against the right project folder on the new machine.
 
+It also helps the next session pick up without re-learning your project:
+
+- **Memory and instructions.** An export carries project memory, `CLAUDE.md` files, rules,
+  skills, commands, agents, plans and workflows.
+- **A handoff note.** One button copies a prompt that has Claude save what it learned and
+  write a short `HANDOFF.md`: the goal, the current state and the next steps.
+- **A testing record.** Each move notes which test suites the project has and which test
+  commands were in routine use, so the new session knows to run them.
+
 Nothing is uploaded anywhere. Sign-in details are never read, copied or exported.
 
 > Claude Handoff is an independent tool. It is not made or endorsed by Anthropic.
@@ -43,21 +52,29 @@ start one Code-tab session in each, so the account shows up in the list. Use
 
 ## Switch accounts on the same PC
 
-Memory, instructions and skills are shared by all accounts on a PC, so only the conversation moves.
-
-1. Open Claude Handoff. Set **Copy from** to the account you are on and **Copy to** to the
+1. While the current account still has quota, click **Copy 'before you switch' prompt**,
+   paste it into the conversation and let Claude finish.
+2. Quit Claude (tray icon > Quit).
+3. In Claude Handoff, set **Copy from** to the account you are on and **Copy to** to the
    one you want to continue on.
-2. Click **Select latest**, then **Copy selected to target**.
-3. In Claude, sign in with the other account and open the Code tab. The conversation is
+4. Click **Select latest**, then **Copy selected to target**.
+5. Start Claude, sign in with the other account and open the Code tab. The conversation is
    in the sidebar.
+6. Start with the [first message](#first-message-after-a-move) below.
+
+Project files, memory, instructions and skills are already shared by every account on the
+PC, so only the conversation is copied and the testing record added.
 
 ## Move to another PC
 
 **On the PC you are leaving**
 
-1. Click **Copy 'before you switch' prompt**, paste it into the conversation and let Claude save what it learned.
+1. Click **Copy 'before you switch' prompt**, paste it into the conversation and let Claude
+   finish.
 2. Select the conversations and click **Export to zip...**
 3. Save the zip and carry it across (USB stick, network share, cloud drive).
+4. Bring the project folder too, with git or by copying it. Your code and test files are
+   not in the zip.
 
 **On the PC you are moving to**
 
@@ -65,14 +82,30 @@ Memory, instructions and skills are shared by all accounts on a PC, so only the 
 2. Open Claude Handoff, click **Import from zip...** and pick the zip.
 3. Pick the account that should get the conversations, check the project folders, and
    click **Import**.
-4. Start Claude and open the Code tab.
+4. Start Claude, open the Code tab and use the first message below.
 
-The zip holds the conversations and what Claude learned while working on them: project
-memory, `CLAUDE.md` files, rules, skills, commands, agents and `HANDOFF.md`, plus a testing
-record: which test and check commands were routine, worked out from the conversations, so the new
-session knows to run them. It does not hold
-your code or test files (use git or copy the folder), settings or credentials, or memory that a claude.ai
-account keeps on Anthropic's servers. See [the details](docs/TECHNICAL.md#what-export-puts-in-the-zip).
+Use the same version of Claude Handoff on both PCs. Zips from earlier versions still import.
+
+## First message after a move
+
+> Read HANDOFF.md, the testing record and your memory first, then run the tests to confirm
+> everything works before continuing.
+
+Claude Handoff records your tests but never runs them, so this is the step that confirms the
+project still works.
+
+## What travels
+
+| Moves | Does not move |
+|---|---|
+| Conversations with their full history | Your code and test files (use git or copy the folder) |
+| Project memory, `HANDOFF.md` and the testing record | Sign-in details, settings files, and files that look like keys or passwords |
+| `CLAUDE.md` files, rules, skills, commands, agents, plans, workflows | Plugins (the log lists any missing on the new PC) |
+| | Memory a claude.ai account keeps on Anthropic's servers |
+
+If a memory note or `HANDOFF.md` differs on the new PC, the newer one is kept and the older
+one is backed up. Other instruction files already on the PC are never overwritten. See
+[the details](docs/TECHNICAL.md#what-export-puts-in-the-zip).
 
 <p align="center">
   <img src="docs/screenshot-progress.png" alt="Progress window showing percentage, amount done, speed and time left" width="460">
@@ -93,7 +126,12 @@ account keeps on Anthropic's servers. See [the details](docs/TECHNICAL.md#what-e
 
 - A zip contains the full conversations, including any file contents, command output and
   secrets that appeared in them, and your private notes. Treat it as private.
-- Quit Claude before importing into the account it is signed in to.
+- Only import zips you made yourself: they can add skills and instructions that Claude follows.
+- Values that look like passwords or keys are masked in the testing record, but masking works
+  by pattern and can miss some.
+- Quit Claude before copying or importing into the account it is signed in to.
+- An account marked **LEFTOVER FOLDER** is a folder the Claude app made while switching
+  accounts and never reads. Pick the account without that label.
 - Many USB sticks are formatted FAT32, which cannot hold a file over 4 GB. Claude Handoff
   warns you before a large export; reformat the stick as exFAT or export in batches.
 - It works with the Claude desktop app's Code tab on Windows. The storage layout is not a
