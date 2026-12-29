@@ -17,7 +17,7 @@
 The Claude desktop app keeps each account's **Code tab** sidebar separate. When you switch
 accounts, or move to a new PC, your conversations do not come with you.
 
-Claude Handoff moves them:
+Claude Handoff moves them, one account at a time:
 
 - **Between accounts on one PC.** Hit a usage limit on one account, copy the conversation
   to another, sign in there and keep going with the full history.
@@ -43,6 +43,8 @@ start one Code-tab session in each, so the account shows up in the list. Use
 
 ## Switch accounts on the same PC
 
+Memory, instructions and skills are shared by all accounts on a PC, so only the conversation moves.
+
 1. Open Claude Handoff. Set **Copy from** to the account you are on and **Copy to** to the
    one you want to continue on.
 2. Click **Select latest**, then **Copy selected to target**.
@@ -53,19 +55,22 @@ start one Code-tab session in each, so the account shows up in the list. Use
 
 **On the PC you are leaving**
 
-1. Select the conversations and click **Export to zip...**
-2. Save the zip and carry it across (USB stick, network share, cloud drive).
+1. Click **Copy 'before you switch' prompt**, paste it into the conversation and let Claude save what it learned.
+2. Select the conversations and click **Export to zip...**
+3. Save the zip and carry it across (USB stick, network share, cloud drive).
 
 **On the PC you are moving to**
 
 1. Quit Claude (tray icon > Quit).
 2. Open Claude Handoff, click **Import from zip...** and pick the zip.
-3. Tick the accounts that should get the conversations, check the project folders, and
+3. Pick the account that should get the conversations, check the project folders, and
    click **Import**.
 4. Start Claude and open the Code tab.
 
-The zip holds the conversations, not your code. Move project files with git or by
-copying the folder.
+The zip holds the conversations and what Claude learned while working on them: project
+memory, `CLAUDE.md` files, rules, skills, commands, agents and `HANDOFF.md`. It does not hold
+your code (use git or copy the folder), settings or credentials, or memory that a claude.ai
+account keeps on Anthropic's servers. See [the details](docs/TECHNICAL.md#what-export-puts-in-the-zip).
 
 <p align="center">
   <img src="docs/screenshot-progress.png" alt="Progress window showing percentage, amount done, speed and time left" width="460">
@@ -85,7 +90,7 @@ copying the folder.
 ## Good to know
 
 - A zip contains the full conversations, including any file contents, command output and
-  secrets that appeared in them. Treat it like the conversations themselves.
+  secrets that appeared in them, and your private notes. Treat it as private.
 - Quit Claude before importing into the account it is signed in to.
 - Many USB sticks are formatted FAT32, which cannot hold a file over 4 GB. Claude Handoff
   warns you before a large export; reformat the stick as exFAT or export in batches.

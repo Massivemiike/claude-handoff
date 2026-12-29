@@ -1,4 +1,4 @@
-# Claude Handoff 2.4: technical notes
+# Claude Handoff 2.5: technical notes
 
 Moves Claude desktop app **Code tab** conversations between accounts on one PC, and
 between PCs through a zip file. For a quick start see the [README](../README.md); for
@@ -32,14 +32,15 @@ to a temporary folder first.
 |---|---|---|
 | Transcript (all messages and tool calls) | `%USERPROFILE%\.claude\projects\<project>\<id>.jsonl` | No, shared by every account on this Windows user |
 | Sub-agent logs, saved tool outputs | `%USERPROFILE%\.claude\projects\<project>\<id>\` | No |
-| Project memory | `%USERPROFILE%\.claude\projects\<project>\memory\` | No |
+| Project memory | `%USERPROFILE%\.claude\projects\<project>\memory\` (`<project>` is the git repository root when there is one) | No |
+| Your instructions, rules, skills and so on | `%USERPROFILE%\.claude\` | No |
 | Sidebar record (title, folder, model, which transcript to resume) | `%LOCALAPPDATA%\Claude-Data\claude_*\claude-code-sessions\<account-id>\<org-id>\local_<id>.json` | **Yes** |
 
 `<project>` is the working folder's path with every character that is not a letter or
 digit replaced by `-`.
 
 - **Between accounts on one PC** only the sidebar record has to be copied; both accounts
-  then point at the same transcript.
+  then point at the same transcript, memory and instructions. The log says so after a copy.
 - **Between PCs** everything in the table has to travel, and every folder path inside the
   record and the transcript has to be rewritten for the new PC.
 
@@ -60,9 +61,35 @@ sessions/<sessionId>/record.json         sidebar record
 sessions/<sessionId>/<cliId>.jsonl       transcript(s), including earlier ones the session refers to
 sessions/<sessionId>/<cliId>/...         sub-agent logs and tool outputs (optional)
 memory/<n>/...                           project memory (optional)
+context/user/...                         your own instructions, skills and so on (optional)
+context/project/<n>/...                  the same kind of files from inside each project (optional)
 ```
 
-Project files are not included. Rewind checkpoints (`~/.claude/file-history`) are not included.
+The last three are what Claude learned or was told. `--no-memory`, or unticking the box, leaves
+them all out. `CLAUDE_CONFIG_DIR` is honoured in place of `~/.claude`.
+
+| Where | What is taken |
+|---|---|
+| `~/.claude` | `CLAUDE.md`, `rules/`, `skills/`, `commands/`, `agents/`, `output-styles/`, `workflows/`, `agent-memory/`, `plans/` |
+| Project folder | `HANDOFF.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/{rules,skills,commands,agents,output-styles,workflows,agent-memory,agent-memory-local}/` |
+| Subfolders, four levels down | The same, except `HANDOFF.md`. Dependency, build and `.git` folders and worktrees are not searched |
+| Repository root | The same from the root itself, when the conversation was in a subfolder or worktree |
+| Memory | The project's folder, the repository root's, and those of its subfolders and worktrees. If `autoMemoryDirectory` is set in the settings, that folder's `.md` files instead (only that one value is read) |
+
+The manifest also lists the names of installed plugins (names only; import says which are
+missing) and files pulled in with `@path` from outside the project and `~/.claude`. Those files
+are **not** copied; the export and import logs name them so you can move them by hand.
+
+**Never exported or imported:** `.credentials.json`, `settings.json`, `settings.local.json`,
+`.mcp.json`, hooks files and plugin folders, `.env*`, key and certificate files, and files or
+folders named like credentials, secrets or tokens (a note such as `token_use.md` still
+travels). Links and junctions are not followed. The export log counts what was left out. This
+goes by file name: a secret written inside a note or a skill is not detected.
+
+**Not included:** project files other than those above, rewind checkpoints
+(`~/.claude/file-history`), prompt history, tasks and to-do lists, and anything a claude.ai
+account keeps on Anthropic's servers, such as account memory: that is not on this disk. The
+zip can hold private notes, so treat it as private.
 
 ## What import does
 
@@ -75,8 +102,18 @@ Project files are not included. Rewind checkpoints (`~/.claude/file-history`) ar
    transcripts (Windows form and Git Bash `/c/...` form). No other byte of a transcript changes.
 4. Files the transcript under the project name Claude Code expects for the new folder.
 5. Writes a sidebar record into each account you picked, using that account's connectors.
-6. Merges project memory: new notes are added, existing notes are kept, `MEMORY.md` gains
-   only the lines it lacks.
+6. Places memory, under the repository root if the folder here is in one. New notes are added.
+   Where a note differs, the more recently changed one wins and the replaced one is backed up.
+   Zips from 2.4 and earlier carry no dates: the local note stays and the incoming one is saved
+   as `<name>.from-handoff.md`, with a line in `MEMORY.md`. `MEMORY.md` gains only the lines it lacks.
+7. Places instructions and skills: missing files are added, yours are never overwritten,
+   except `HANDOFF.md`: the more recently changed one wins and the replaced one is backed up
+   (with no date in the zip, yours stays and the incoming one is saved beside it). A
+   differing `CLAUDE.md` or plan is saved beside yours as `*.from-handoff.md`.
+   Inside `rules`, `skills`, `commands`, `agents`, `output-styles` and `workflows` an extra file
+   would be loaded twice, so yours is kept and the log names it.
+
+A move goes to one account at a time.
 
 Conflict choices when a conversation is already on the PC: keep the newer one (default),
 never replace, always replace, or import as a separate copy with new ids.
@@ -165,12 +202,12 @@ python claude_handoff.py --list
 python claude_handoff.py --copy latest --from current --to Personal [--dry-run]
 python claude_handoff.py --export out.zip [--from Work] [--sessions latest|all|ID,ID] [--no-extras] [--no-memory]
 python claude_handoff.py --inspect out.zip
-python claude_handoff.py --import out.zip --to Work,Personal [--map "OLD=NEW"] [--on-conflict newest|skip|replace|copy] [--dry-run]
+python claude_handoff.py --import out.zip --to Work [--map "OLD=NEW"] [--on-conflict newest|skip|replace|copy] [--dry-run]
 python claude_handoff.py --undo
 ```
 
 Accounts are given as a nickname, `current` (the signed-in account), or the first characters
-of an account id. `--import --to all` targets every account on the PC.
+of an account id. `--import` takes exactly one account in `--to`.
 
 The same options work with the exe (`.\ClaudeHandoff.exe --list`). Because it is a windowed
 program, PowerShell does not wait for it and the output lands after the next prompt; add

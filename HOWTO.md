@@ -30,9 +30,21 @@ file is not signed by a publisher. Click **More info**, then **Run anyway**.
 
 ---
 
+## Before every move: have Claude write down what it knows
+
+In Claude Handoff click **Copy 'before you switch' prompt**, paste it into the conversation and
+let Claude finish. It saves your preferences, decisions and gotchas to memory and writes
+`HANDOFF.md` in the project folder. Both travel with a move. A move goes to one account at a time.
+After the move, start the new session with: "Read HANDOFF.md and your memory first, then continue."
+
+---
+
 ## A. Switch accounts on the same PC
 
-1. In Claude, let the current reply finish (or stop it).
+Memory, instructions and skills are stored once per Windows user, so both accounts already
+see them. Only the conversation has to be copied.
+
+1. In Claude, run the prompt above and let the reply finish.
 2. Open Claude Handoff.
 3. **Copy from**: the account you are on now (marked `SIGNED IN NOW`).
 4. **Copy to**: the account you want to continue on.
@@ -49,11 +61,14 @@ To go back later, do the same with the dropdowns swapped (the **Swap** button).
 
 ### On the PC you are leaving
 
+Run the 'before you switch' prompt first. Then:
+
 1. Open Claude Handoff and select the conversations you want to take.
 2. Click **Export to zip...**
 3. Choose what to export: the selected conversations, everything in this account,
    or everything in every account.
-4. Click **Save zip...** and save the file.
+4. Leave **Memory, instructions and skills Claude learned from** ticked, click **Save zip...**
+   and save the file.
 5. Carry the zip to the other PC (USB stick, network share, cloud drive).
 6. Move the **project files** separately (git clone, or copy the folder). The zip
    holds the conversation, not your code.
@@ -63,14 +78,14 @@ To go back later, do the same with the dropdowns swapped (the **Swap** button).
 1. Quit Claude completely (tray icon > Quit).
 2. Open Claude Handoff and click **Import from zip...**, then pick the zip.
 3. **Step 1** - tick the conversations to import (all are selected to begin with).
-4. **Step 2** - click each account that should get them. You can pick several.
+4. **Step 2** - click the one account that should get them. To add another, import again.
 5. **Step 3** - check where each project folder is on this PC. Claude Handoff guesses;
    to fix a row, select it and click **Change folder for the selected row...**
    A folder marked "Will be created (empty)" does not exist yet: either point the
    row at the real folder, or let Claude Handoff create it and put the project there after.
 6. Optional: click **Preview (change nothing)** to see what would happen.
-7. Click **Import** and confirm.
-8. Start Claude, sign in to one of the accounts you picked, open the Code tab.
+7. Click **Import** and confirm. Read the log: it lists plugins to install and files to move by hand.
+8. Start Claude, sign in to the account you picked, open the Code tab.
 
 ---
 
@@ -150,7 +165,16 @@ newer one, never replace, always replace, or import it as a separate copy.
 - Connectors are per account. A connector only the old account had is not available
   after the move.
 - The zip contains everything said in those conversations, including file contents and
-  any secrets that appeared. Treat it like the conversations themselves.
+  any secrets that appeared, plus your memory notes and instructions. Treat it as private.
+- Settings, sign-in details, `.env` and key files are never put in the zip. Set those up
+  again by hand.
+- Where your own file on the new PC differs, look for `*.from-handoff.md` beside it and merge
+  what you want. A newer memory note or `HANDOFF.md` replaces an older one (**Undo last change**
+  restores it).
+- Memory that your claude.ai account keeps (from chats) is on Anthropic's servers, not on this
+  PC, so Claude Handoff cannot take it. Move it by hand in the Claude app: **Settings > Your
+  Claude > Export memory**, then import it in the other account. Import is experimental, and an
+  organization can turn export off.
 - Only Code-tab conversations stored on the PC can be moved. Regular chats, Cowork tasks
   and cloud sessions stay with the account they were made on.
 

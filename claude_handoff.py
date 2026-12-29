@@ -54,7 +54,7 @@ try:
 except (ImportError, ValueError):  # not Windows
     ctypes = wintypes = None
 
-__version__ = "2.4"
+__version__ = "2.5"
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 SESSION_ID_RE = re.compile(r"^local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
@@ -842,6 +842,7 @@ def copy_sessions(sessions: list[Session], source: Account, target: Account, *,
             done += status != "same"
     finally:
         journal.commit(log)
+    shared_note(sessions, log)
     log(f"{'Would copy' if dry_run else 'Copied'} {done} conversation(s).")
     return done
 
@@ -928,6 +929,385 @@ def suggest_folder(cwd: str, src_home: str | None) -> str:
     if native and not internal and Path(Path(cwd).anchor).exists():
         return str(Path(cwd))
     return str(Path.home() / "Claude Handoff Imports" / (parts[-1] if parts else "project"))
+
+
+# ----------------------------------------------------------- learned context
+
+# What Claude reads besides the transcript: instructions, memory, skills and the like.
+LOADED_DIRS = ("rules", "skills", "commands", "agents", "output-styles", "workflows")  # picked up by file name
+INNER_PRUNE = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+PROJECT_PRUNE = INNER_PRUNE | {"env", "dist", "build", "out", "target", "bin", "obj", "vendor", "site-packages",
+                               ".next", ".cache", "appdata"}
+PROJECT_DEPTH = 4  # how far below a project folder CLAUDE.md and .claude are looked for
+PROJECT_DIR_LIMIT = 5000
+SECRET_WORDS = re.compile(r"credential|secret|token", re.I)
+SECRET_NAME = re.compile(r"^\.?(my[-_ ]?)?((api|access|auth)[-_ ]?)?(credentials?|secrets?|tokens?)$", re.I)
+SIDE_MARK = ".from-handoff"
+IMPORT_RE = re.compile(r"(?:^|(?<=\s))@([^\s`'\"()<>@]+)")
+PLUGIN_RE = re.compile(r"^[\w.@-]{1,120}$")
+HANDOFF_PROMPT = ("Before I switch accounts, save to memory everything lasting you learned in this session that a new "
+                  "session would need: my preferences and corrections, decisions and why, options we rejected and why, "
+                  "what we tried that failed, gotchas, and commands that work. Then write HANDOFF.md in the project "
+                  "folder, replacing any old one, with the goal, the current state (done, half-finished, untested), "
+                  "next steps and open questions. Keep it short; the full conversation moves too. Do not include "
+                  "passwords, keys or other secrets.")
+
+
+def left_out_reason(name: str, is_dir: bool = False) -> str:
+    """Why a file or folder is never exported or imported, or '' if it may travel."""
+    low = name.lower()
+    if low in ("settings.json", "settings.local.json", ".mcp.json", "hooks.json", ".claude-plugin"):
+        return "settings, connectors or hooks"
+    if low.startswith(".env") or low in (".netrc", ".npmrc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa") \
+            or low.endswith((".env", ".key", ".pem", ".pfx", ".p12", ".ppk")):
+        return "keys or environment files"
+    stem = low if is_dir else os.path.splitext(low)[0]
+    # A note about "token use" is something Claude learned; a file that IS "tokens" is not.
+    loose = not is_dir and not low.endswith(".md")
+    if low == ".credentials.json" or SECRET_NAME.match(stem) or (loose and SECRET_WORDS.search(low)):
+        return "named like credentials, secrets or tokens"
+    return ""
+
+
+def context_kind(scope: str, rel: str) -> str:
+    """What a context file is: 'instructions', 'memory', 'loaded' or 'plan'. '' means it is not allowed.
+
+    This is the single list of what may travel; export collects by it and import enforces it."""
+    if not safe_rel(rel):
+        return ""
+    parts = rel.split("/")
+    if any(left_out_reason(p, i < len(parts) - 1) for i, p in enumerate(parts)):
+        return ""
+    if scope == "user":
+        if rel == "CLAUDE.md":
+            return "instructions"
+        head, tail, memory = parts[0], parts[1:], ("agent-memory",)
+    elif scope == "project":
+        if rel == "HANDOFF.md":
+            return "instructions"
+        at = parts.index(".claude") if ".claude" in parts else len(parts) - 1
+        if at > PROJECT_DEPTH or any(p.lower() in PROJECT_PRUNE for p in parts[:at]):
+            return ""
+        if ".claude" not in parts:
+            return "instructions" if parts[-1] in ("CLAUDE.md", "CLAUDE.local.md") else ""
+        if parts[at + 1:] == ["CLAUDE.md"]:
+            return "instructions"
+        head, tail = (parts[at + 1], parts[at + 2:]) if len(parts) > at + 1 else ("", [])
+        memory = ("agent-memory", "agent-memory-local")
+    else:
+        return ""
+    if not tail or any(p.lower() in INNER_PRUNE or p.lower() == ".claude" for p in tail):
+        return ""
+    if head in LOADED_DIRS:
+        return "loaded"
+    if head in memory:
+        return "memory"
+    return "plan" if head == "plans" and scope == "user" else ""
+
+
+def is_link(path: Path) -> bool:
+    """A symlink or a Windows junction: never followed."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    return os.path.islink(path) or getattr(st, "st_reparse_tag", 0) in (0xA0000003, 0xA000000C)
+
+
+def plain_file(path: Path) -> bool:
+    return path.is_file() and not is_link(path)
+
+
+def same_folder(a, b) -> bool:
+    return os.path.normcase(os.path.abspath(plain(a))) == os.path.normcase(os.path.abspath(plain(b)))
+
+
+def path_parts(p: str) -> list[str]:
+    return [x for x in re.split(r"[\\/]", p) if x]
+
+
+def relation(cwd: str, other: str) -> str:
+    """How cwd stands to other: 'parent', 'child', 'sibling' (a worktree beside it) or ''."""
+    a, b = [x.lower() for x in path_parts(cwd)], [x.lower() for x in path_parts(other)]
+    if len(a) < 2 or ".." in a or ".." in b:
+        return ""
+    if len(a) < len(b) and b[:len(a)] == a:
+        return "parent"
+    if len(b) < len(a) and a[:len(b)] == b:
+        return "child"
+    if len(a) == len(b) and a[:-1] == b[:-1] and a != b:
+        short, long_ = sorted((a[-1], b[-1]), key=len)
+        if long_.startswith(short) and long_[len(short)] in "-_.":
+            return "sibling"
+    return ""
+
+
+def too_broad(folder: Path) -> bool:
+    """The home folder, a drive root, or something above the home folder: not a project."""
+    f = os.path.normcase(os.path.abspath(plain(folder)))
+    home = os.path.normcase(os.path.abspath(str(Path.home())))
+    return f == os.path.dirname(f) or home == f or home.startswith(f.rstrip("\\/") + os.sep)
+
+
+def git_root(folder: Path) -> Path | None:
+    """The repository a folder belongs to; for a worktree, the main repository."""
+    for p in (folder, *folder.parents):
+        if too_broad(p):
+            break
+        dot = p / ".git"
+        if dot.is_dir():
+            return p
+        if dot.is_file():
+            try:
+                m = re.match(r"gitdir:\s*(.+?)[\\/]\.git[\\/]worktrees[\\/]",
+                             dot.read_text(encoding="utf-8", errors="ignore"))
+            except OSError:
+                return p
+            return Path(os.path.normpath(p / m.group(1))) if m else p
+    return None
+
+
+def settings_memory_dir(config_dir: Path, cwd: str) -> Path | None:
+    """The memory folder the settings name, if any. Only that one value is read from them."""
+    files = [config_dir / "settings.json"]
+    if cwd and os.path.isabs(cwd) and not too_broad(Path(cwd)):
+        files = [Path(cwd) / ".claude" / "settings.local.json", Path(cwd) / ".claude" / "settings.json"] + files
+    for f in files:
+        try:
+            value = json.loads(f.read_text(encoding="utf-8-sig")).get("autoMemoryDirectory")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(value, str) and value:
+            folder = Path(os.path.expanduser(value))
+            if folder.is_absolute() and not too_broad(folder):
+                return folder
+    return None
+
+
+def dir_cwd(project_dir: Path) -> str:
+    """The real working folder behind a folder under projects/, read from a transcript in it."""
+    for t in sorted(project_dir.glob("*.jsonl"))[:5]:
+        try:
+            with open(t, "rb") as fh:
+                head = fh.read(CHUNK)
+        except OSError:
+            continue
+        for m in set(CWD_RE.findall(head)):
+            try:
+                cwd = json.loads(m)
+                if encode_project_dir(cwd) == project_dir.name:
+                    return cwd
+            except ValueError:
+                pass
+    return ""
+
+
+def related_memory(cwd: str, projects_root: Path) -> list[tuple[str, Path]]:
+    """Memory folders of the repository, subfolders and worktrees around a working folder."""
+    out: list[tuple[str, Path]] = []
+    folder = Path(cwd)
+    if not cwd or not os.path.isabs(cwd) or too_broad(folder):
+        return out
+    try:
+        name = encode_project_dir(cwd)
+    except ValueError:
+        return out
+    root = git_root(folder) if folder.is_dir() else None
+    if root and not same_folder(root, folder) and not too_broad(root):
+        with contextlib.suppress(ValueError):
+            mem = projects_root / encode_project_dir(str(root)) / "memory"
+            if mem.is_dir():
+                out.append((str(root), mem))
+    if projects_root.is_dir():
+        for d in sorted(projects_root.iterdir()):
+            if not d.name.startswith(name + "-") or not (d / "memory").is_dir():
+                continue
+            real = dir_cwd(d)
+            if real and (relation(real, cwd) == "child" or
+                         (root and Path(real).is_dir() and same_folder(git_root(Path(real)) or real, root))):
+                out.append((real, d / "memory"))
+    return out
+
+
+def walk_files(top: Path, base: Path, left: dict) -> list[tuple[str, Path]]:
+    """Files below top as (path relative to base, file), without following links or caches."""
+    out: list[tuple[str, Path]] = []
+
+    def note(reason: str) -> None:
+        left[reason] = left.get(reason, 0) + 1
+
+    if is_link(top):
+        if os.path.lexists(top):
+            note("links to somewhere else")
+        return out
+    for folder, dirs, names in os.walk(top):
+        keep = []
+        for d in sorted(dirs):
+            reason = "links to somewhere else" if is_link(Path(folder) / d) else \
+                "caches and dependencies" if d.lower() in INNER_PRUNE else left_out_reason(d, True)
+            if reason:
+                note(reason)
+            else:
+                keep.append(d)
+        dirs[:] = keep
+        for n in sorted(names):
+            f = Path(folder) / n
+            reason = "links to somewhere else" if is_link(f) else left_out_reason(n)
+            rel = f.relative_to(base).as_posix()
+            if reason:
+                note(reason)
+            elif not safe_rel(rel):
+                note("names that cannot be used on every OS")
+            elif f.is_file():
+                out.append((rel, f))
+    return out
+
+
+def count_private(folder: Path, names, left: dict) -> None:
+    """Count the never-exported files sitting next to what was collected."""
+    for n in names:
+        reason = left_out_reason(n)
+        if reason and (folder / n).is_file():
+            left[reason] = left.get(reason, 0) + 1
+
+
+def listing(folder: Path) -> list[str]:
+    try:
+        return sorted(os.listdir(folder))
+    except OSError:
+        return []
+
+
+def user_context(config_dir: Path, left: dict) -> list[tuple[str, Path]]:
+    base = long_path(config_dir)
+    count_private(base, listing(base), left)
+    out = [("CLAUDE.md", base / "CLAUDE.md")] if plain_file(base / "CLAUDE.md") else []
+    for name in (*LOADED_DIRS, "agent-memory", "plans"):
+        out += walk_files(base / name, base, left)
+    return [(rel, f) for rel, f in out if context_kind("user", rel)]
+
+
+def project_context(folder: str, config_dir: Path, left: dict, deep: bool = True) -> list[tuple[str, Path]]:
+    """The instructions, skills and agent memory kept inside a project folder."""
+    if not folder or not os.path.isabs(folder) or not long_path(folder).is_dir():
+        return []
+    deep = deep and not too_broad(Path(folder))
+    base = long_path(folder)
+    out = [("HANDOFF.md", base / "HANDOFF.md")] if plain_file(base / "HANDOFF.md") else []
+    stack, seen = [(base, 0)], 0
+    while stack and seen < PROJECT_DIR_LIMIT:
+        here, depth = stack.pop()
+        seen += 1
+        names = listing(here)
+        for n in names:
+            if n in ("CLAUDE.md", "CLAUDE.local.md") and plain_file(here / n):
+                out.append(((here / n).relative_to(base).as_posix(), here / n))
+        count_private(here, [n for n in names if n.lower().startswith((".env", ".mcp"))], left)
+        dot = here / ".claude"
+        if dot.is_dir() and not is_link(dot) and not same_folder(dot, config_dir):
+            count_private(dot, listing(dot), left)
+            if plain_file(dot / "CLAUDE.md"):
+                out.append(((dot / "CLAUDE.md").relative_to(base).as_posix(), dot / "CLAUDE.md"))
+            for name in (*LOADED_DIRS, "agent-memory", "agent-memory-local"):
+                out += walk_files(dot / name, base, left)
+        if deep and depth < PROJECT_DEPTH:
+            for n in reversed(names):
+                d = here / n
+                if n.lower() not in PROJECT_PRUNE and n != ".claude" and d.is_dir() and not is_link(d) \
+                        and not (d / "pyvenv.cfg").is_file() and not same_folder(d, config_dir):
+                    stack.append((d, depth + 1))
+    return [(rel, f) for rel, f in out if context_kind("project", rel)]
+
+
+def gather_context(cwds: list[str], config_dir: Path, left: dict) -> list[dict]:
+    """Everything to export besides conversations and project memory."""
+    groups = []
+    files = user_context(config_dir, left)
+    if files:
+        groups.append({"scope": "user", "files": files})
+    done = {os.path.normcase(c) for c in cwds}
+    for cwd in cwds:
+        found = [{"scope": "project", "cwd": cwd, "files": project_context(cwd, config_dir, left)}]
+        root = git_root(Path(cwd)) if cwd and os.path.isabs(cwd) and Path(cwd).is_dir() else None
+        if root and relation(str(root), cwd) in ("parent", "sibling") and os.path.normcase(str(root)) not in done:
+            done.add(os.path.normcase(str(root)))
+            found.append({"scope": "project", "cwd": str(root), "for": cwd,
+                          "files": project_context(str(root), config_dir, left, deep=False)})
+        groups += [g for g in found if g["files"]]
+    return groups
+
+
+def external_imports(groups: list[dict], config_dir: Path) -> list[str]:
+    """Files pulled in with @path from outside the project and the Claude folder: these do not travel."""
+    found = set()
+    for g in groups:
+        inside = [config_dir] + ([Path(g["cwd"])] if g["scope"] == "project" else [])
+        inside = [os.path.normcase(os.path.realpath(plain(d))) + os.sep for d in inside]
+        for rel, f in g["files"]:
+            if not f.name.endswith(".md") or not (f.name.startswith("CLAUDE") or "rules/" in rel):
+                continue
+            try:
+                text = f.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            text = re.sub(r"(?s)```.*?```|`[^`\n]*`", " ", text)
+            for ref in IMPORT_RE.findall(text):
+                target = Path(os.path.expanduser(ref.rstrip(".,;:!?")))
+                target = target if target.is_absolute() else Path(plain(f)).parent / target
+                try:
+                    if target.is_file():
+                        real = os.path.realpath(target)
+                        if not any(os.path.normcase(real).startswith(d) for d in inside):
+                            found.add(real)
+                except (OSError, ValueError):
+                    pass
+    return sorted(found)
+
+
+def installed_plugins(config_dir: Path) -> list[str]:
+    """The names of the installed plugins, and nothing else about them."""
+    try:
+        data = json.loads((config_dir / "plugins" / "installed_plugins.json").read_text(encoding="utf-8-sig"))
+        return sorted(n for n in data["plugins"] if isinstance(n, str) and PLUGIN_RE.match(n))
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def mapped_folder(pm: PathMap, cwd: str, for_cwd: str | None) -> str | None:
+    """Where a folder from the exporting PC is on this one. A repository or worktree that no
+    conversation was filed under is placed by where the folder that led to it went."""
+    direct = pm.map(cwd)
+    if direct != cwd or not for_cwd:
+        return direct
+    moved = pm.map(for_cwd)
+    if moved == for_cwd:
+        return cwd
+    how = relation(cwd, for_cwd)
+    if how == "sibling":
+        return str(Path(moved).parent / path_parts(cwd)[-1])
+    if how == "parent":
+        tail = [x.lower() for x in path_parts(for_cwd)[len(path_parts(cwd)):]]
+        if [x.lower() for x in path_parts(moved)[-len(tail):]] == tail and len(Path(moved).parents) >= len(tail):
+            return str(Path(moved).parents[len(tail) - 1])
+    return None
+
+
+def shared_note(sessions: list[Session], log) -> None:
+    """Say what a copy between accounts on this PC does not need to move."""
+    seen = set()
+    for s in sessions:
+        if s.transcript is None or s.cwd in seen:
+            continue
+        seen.add(s.cwd)
+        projects_root = s.transcript.parent.parent
+        override = settings_memory_dir(Path(plain(projects_root)).parent, s.cwd)
+        folders = [override] if override else \
+            [s.transcript.parent / "memory"] + [m for _, m in related_memory(s.cwd, projects_root)]
+        notes = sum(1 for d in folders if d.is_dir() for f in d.rglob("*.md") if f.name != "MEMORY.md")
+        name = (path_parts(s.cwd) or ["(unknown folder)"])[-1]
+        log(f"  {name}: " + (f"project memory ({notes} note(s)) and instructions are shared by both accounts; no copy needed"
+                             if notes or any((d / "MEMORY.md").is_file() for d in folders) else
+                             "no project memory saved; instructions and skills are shared by both accounts"))
 
 
 # -------------------------------------------------------------------- export
@@ -1036,7 +1416,8 @@ def estimate_size(sessions: list[Session], include_extras: bool, cache: dict | N
 
 
 def export_bundle(sessions: list[Session], dest, *, include_extras: bool = True,
-                  include_memory: bool = True, log=print, progress: Progress | None = None) -> dict:
+                  include_memory: bool = True, log=print, progress: Progress | None = None,
+                  config_dir: Path | None = None) -> dict:
     """Write the chosen conversations to a zip that another PC can import."""
     progress = progress or Progress()
     chosen: dict[str, Session] = {}
@@ -1056,6 +1437,23 @@ def export_bundle(sessions: list[Session], dest, *, include_extras: bool = True,
     progress.begin("Measuring what to export")
     ordered = sorted(chosen.values(), key=lambda s: s.activity, reverse=True)
     total = estimate_size(ordered, include_extras)
+    config_dir = Path(config_dir) if config_dir else default_projects_dir().parent
+    context, groups, left_out, outside, plugins = [], [], {}, [], []
+    if include_memory:
+        progress.item = "Looking for instructions, skills and memory"
+        cwds: list[str] = []
+        for s in ordered:
+            heads = [s.cwd]
+            for t in s.all_transcripts:
+                with contextlib.suppress(OSError), open(t, "rb") as fh:
+                    heads.append(transcript_cwd(t, fh.read(CHUNK), s.cwd))
+            cwds += [c for c in dict.fromkeys(heads) if c and c not in cwds]
+        groups = gather_context(cwds, config_dir, left_out)
+        outside, plugins = external_imports(groups, config_dir), installed_plugins(config_dir)
+        for g in groups:
+            for _, f in g["files"]:
+                with contextlib.suppress(OSError):
+                    total += f.stat().st_size
     progress.begin(f"Writing {dest.name}", total)
     skipped: list[str] = []
     try:
@@ -1082,6 +1480,33 @@ def export_bundle(sessions: list[Session], dest, *, include_extras: bool = True,
                         progress.advance(len(first))
                         first = next(chunks, b"")
                 files[name] = {"sha256": digest.hexdigest(), "size": size}
+
+            def add_learned(name: str, f: Path, what: str) -> bool:
+                """add_optional, also noting when the file last changed."""
+                if not safe_rel(name):  # with its prefix too long: the whole zip would be refused
+                    log(f"  left out {what} (its path is too long to move)")
+                    return False
+                try:
+                    mtime = f.stat().st_mtime
+                except OSError as exc:
+                    log(f"  left out {what} (could not be read: {exc})")
+                    return False
+                if not add_optional(name, f, what):
+                    return False
+                files[name]["mtime"] = mtime
+                return True
+
+            def add_memory(cwd: str, mem_dir: Path, for_cwd: str | None = None, notes_only: bool = False) -> None:
+                if cwd in memory_seen or not mem_dir.is_dir():
+                    return
+                memory_seen.add(cwd)
+                prefix, rels = f"memory/{len(memory)}", []
+                for rel, f in walk_files(long_path(mem_dir), long_path(mem_dir), left_out):
+                    if (not notes_only or rel.endswith(".md")) and add_learned(f"{prefix}/{rel}", f, f"memory note {rel}"):
+                        rels.append(rel)
+                if rels:
+                    memory.append({"cwd": cwd, "prefix": prefix, "files": rels,
+                                   **({"for": for_cwd} if for_cwd else {})})
 
             def add_optional(name: str, f: Path, what: str) -> bool:
                 try:
@@ -1116,16 +1541,14 @@ def export_bundle(sessions: list[Session], dest, *, include_extras: bool = True,
                                 side.append(rel)
                     transcripts.append({"cliId": t.stem, "cwd": cwd, "primary": i == 0, "file": f"{base}/{t.stem}.jsonl",
                                         "lastTimestamp": file_last_ts(t, limit), "sidecar": side})
-                    mem_dir = t.parent / "memory"
-                    if include_memory and cwd not in memory_seen and mem_dir.is_dir():
-                        memory_seen.add(cwd)
-                        rels = []
-                        for f in sorted(x for x in mem_dir.rglob("*") if x.is_file()):
-                            rel = f.relative_to(mem_dir).as_posix()
-                            if safe_rel(rel) and add_optional(f"memory/{len(memory)}/{rel}", f, f"memory note {rel}"):
-                                rels.append(rel)
-                        if rels:
-                            memory.append({"cwd": cwd, "prefix": f"memory/{len(memory)}", "files": rels})
+                    if include_memory:
+                        override = settings_memory_dir(config_dir, cwd)
+                        if override:  # a folder named in settings may hold anything: take the notes only
+                            add_memory(cwd, override, notes_only=True)
+                        else:
+                            add_memory(cwd, t.parent / "memory")
+                            for real, mem_dir in related_memory(cwd, t.parent.parent):
+                                add_memory(real, mem_dir, cwd)
                 return {"sessionId": s.session_id, "title": s.title, "cwd": s.cwd, "activity": s.activity,
                         "stamp": s.stamp, "turns": s.data.get("completedTurns"), "model": s.data.get("model"),
                         "record": f"{base}/record.json", "transcripts": transcripts}
@@ -1141,12 +1564,31 @@ def export_bundle(sessions: list[Session], dest, *, include_extras: bool = True,
                 log(f"EXPORTED  {s.title}")
             if not out_sessions:
                 raise ValueError("None of the chosen conversations could be read.")
+            projects_seen = 0
+            for g in groups:
+                if g["scope"] == "user":
+                    prefix = "context/user"
+                else:
+                    prefix, projects_seen = f"context/project/{projects_seen}", projects_seen + 1
+                progress.item = "Instructions, skills and memory"
+                rels = [rel for rel, f in g["files"] if add_learned(f"{prefix}/{rel}", f, rel)]
+                if rels:
+                    context.append({**g, "prefix": prefix, "files": rels})
+            if include_memory:
+                log(f"Included what Claude learned: {sum(len(m['files']) for m in memory)} project memory note(s), "
+                    f"{sum(len(c['files']) for c in context)} instruction, skill and other file(s).")
+            if left_out:
+                log(f"Left out on purpose ({sum(left_out.values())}): "
+                    + "; ".join(f"{n} {why}" for why, n in sorted(left_out.items())))
+            for path in outside:
+                log(f"  NOT included, move by hand (imported with @ from outside the project): {path}")
             progress.begin("Finishing: writing the index and making sure everything is on the drive")
             progress.item = "This can take a while on a USB stick. Do not remove the drive yet."
             manifest = {"format": BUNDLE_FORMAT, "version": BUNDLE_VERSION, "claudely": __version__,
                         "created": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
                         "platform": sys.platform, "home": str(Path.home()),
-                        "sessions": out_sessions, "memory": memory, "files": files}
+                        "sessions": out_sessions, "memory": memory, "context": context,
+                        "externalImports": outside, "plugins": plugins, "files": files}
             zf.writestr(MANIFEST_NAME, json.dumps(manifest, indent=1))
             zf.close()
             disk.flush()
@@ -1187,6 +1629,13 @@ class Bundle:
         self.files: dict = manifest.get("files") or {}
         self.sessions: list[dict] = manifest.get("sessions") or []
         self.memory: list[dict] = manifest.get("memory") or []
+        self.context: list[dict] = manifest.get("context") or []
+
+        def names(key: str) -> list[str]:
+            value = manifest.get(key)
+            return [v for v in value if isinstance(v, str) and v.isprintable()] if isinstance(value, list) else []
+        self.plugins = [v for v in names("plugins") if PLUGIN_RE.match(v)]
+        self.external_imports = names("externalImports")
         try:
             self._validate()
         except (KeyError, TypeError, AttributeError):
@@ -1220,8 +1669,21 @@ class Bundle:
                 for rel in t["sidecar"]:
                     need(f"sessions/{s['sessionId']}/{t['cliId']}/{rel}")
         for m in self.memory:
+            if not isinstance(m["cwd"], str) or not isinstance(m.get("for", ""), str):
+                raise ValueError("The zip contains an invalid memory entry.")
             for rel in m["files"]:
                 need(f"{m['prefix']}/{rel}")
+        for c in self.context:
+            scope = c["scope"]
+            if not re.match(r"^context/user$" if scope == "user" else r"^context/project/\d+$", c["prefix"]):
+                raise ValueError("The zip contains an invalid context entry.")
+            if scope == "project" and (not isinstance(c["cwd"], str) or (
+                    "for" in c and relation(c["cwd"], c["for"]) not in ("parent", "sibling"))):
+                raise ValueError("The zip contains an invalid context entry.")
+            for rel in c["files"]:
+                if not context_kind(scope, rel):
+                    raise ValueError(f"The zip lists a file it should not: {rel!r}")
+                need(f"{c['prefix']}/{rel}")
 
     progress: Progress | None = None  # set while an import is running
 
@@ -1274,7 +1736,8 @@ class Bundle:
                     total += self.files[t["file"]]["size"]
                     total += sum(self.files[f"sessions/{s['sessionId']}/{t['cliId']}/{rel}"]["size"] for rel in t["sidecar"])
         if include_memory:
-            total += sum(self.files[f"{m['prefix']}/{rel}"]["size"] for m in self.memory for rel in m["files"])
+            total += sum(self.files[f"{m['prefix']}/{rel}"]["size"]
+                         for m in self.memory + self.context for rel in m["files"])
         return total
 
     def folders(self, session_ids=None) -> list[str]:
@@ -1337,14 +1800,14 @@ def import_bundle(bundle: Bundle, session_ids, targets: list[Account], folder_ma
     """Bring conversations from a zip onto this PC. Returns how many were imported."""
     if policy not in POLICIES:
         raise ValueError(f"Unknown conflict policy {policy!r}.")
-    if not targets:
-        raise ValueError("Choose at least one account to import into.")
+    if len(targets) != 1:
+        raise ValueError("Choose exactly one account to import into; a move goes to one account at a time.")
     progress = progress or Progress()
     projects = long_path(projects_dirs[0])
     local = index_transcripts(projects_dirs)
     pm = PathMap(folder_map)
     would = "WOULD " if dry_run else ""
-    done, used_cwds = 0, set()
+    done, used_cwds, handoff = 0, set(), False
     wanted = [s for s in bundle.sessions if session_ids is None or s["sessionId"] in session_ids]
     total = bundle.size_of({s["sessionId"] for s in wanted}, include_memory)
     if not dry_run:
@@ -1366,21 +1829,22 @@ def import_bundle(bundle: Bundle, session_ids, targets: list[Account], folder_ma
             except (ValueError, OSError) as exc:
                 log(f"FAILED    {title} - {exc}")
                 continue
-            used_cwds.update(t["cwd"] for t in sess["transcripts"])
+            used_cwds.update([sess["cwd"]] + [t["cwd"] for t in sess["transcripts"]])
             done += 1
             log(f"{would}IMPORT{'' if dry_run else 'ED'}  {title}" + "".join(f"\n            - {n}" for n in notes))
         if include_memory:
-            progress.item = "Project memory"
-            for m in bundle.memory:
-                if m["cwd"] in used_cwds:
-                    _import_memory(bundle, m, pm, projects, journal, log)
+            progress.item = "Memory, instructions and skills"
+            handoff = _import_learned(bundle, used_cwds, pm, projects, long_path(Path(projects_dirs[0]).parent),
+                                      journal, log)
     except Cancelled:
         log(f"Stopped after {done} conversation(s). Use Undo last change to remove what was imported so far.")
         raise
     finally:
         bundle.progress = None
         journal.commit(log)
-    log(f"{'Would import' if dry_run else 'Imported'} {done} conversation(s) into {len(targets)} account(s).")
+    log(f"{'Would import' if dry_run else 'Imported'} {done} conversation(s) into {short_name(targets[0], load_names())}.")
+    if handoff and not dry_run:
+        log('Start the new session with: "Read HANDOFF.md and your memory first, then continue."')
     return done
 
 
@@ -1479,23 +1943,157 @@ def _import_one(bundle: Bundle, sess: dict, targets: list[Account], pm: PathMap,
     return notes
 
 
-def _import_memory(bundle: Bundle, m: dict, pm: PathMap, projects: Path, journal: Journal, log) -> None:
-    try:
-        mem_dir = projects / encode_project_dir(pm.map(m["cwd"])) / "memory"
-    except ValueError:
-        return
-    added = merged = kept = 0
-    for rel in m["files"]:
-        dest, data = mem_dir / rel, bundle.read(f"{m['prefix']}/{rel}")
-        if not dest.exists():
-            added += journal.write(dest, data, "project memory") == "add"
-        elif rel == "MEMORY.md":
-            merged += journal.write(dest, merge_memory_index(dest.read_bytes(), data), "project memory") == "replace"
-        elif file_sha(dest) != sha256(data):
-            kept += 1
-    if added or merged or kept:
-        log(f"  memory for {Path(pm.map(m['cwd'])).name}: {added} file(s) added, index "
-            f"{'merged' if merged else 'unchanged'}, {kept} existing file(s) kept as they are")
+def _import_learned(bundle: Bundle, used_cwds: set, pm: PathMap, projects: Path, config_dir: Path,
+                    journal: Journal, log) -> bool:
+    """Project memory, then instructions, skills and the rest. True if a HANDOFF.md came across."""
+    handoff = False
+    def used(entry: dict) -> bool:
+        return entry["cwd"] in used_cwds or entry.get("for") in used_cwds
+
+    def memory_home(folder: str) -> tuple[Path, bool]:
+        """Where Claude keeps memory for a folder here, and whether the settings chose it."""
+        override = settings_memory_dir(Path(plain(config_dir)), folder)
+        if override:
+            return long_path(override), True
+        root = git_root(Path(folder)) if os.path.isabs(folder) else None
+        return projects / encode_project_dir(str(root) if root else folder) / "memory", False
+
+    for m in bundle.memory:
+        if not used(m):
+            continue
+        new = mapped_folder(pm, m["cwd"], m.get("for"))
+        name = (path_parts(new or m["cwd"]) or ["?"])[-1]
+        try:
+            mem_dir, chosen = memory_home(new) if new else (None, False)
+        except ValueError:
+            mem_dir = None
+        if mem_dir is None:
+            log(f"  memory for {name}: not imported, its folder on this PC could not be worked out")
+            continue
+        items = []
+        for rel in m["files"]:
+            parts = rel.split("/")
+            if any(left_out_reason(p, i < len(parts) - 1) for i, p in enumerate(parts)) or (chosen and not rel.endswith(".md")):
+                log(f"  memory for {name}: left out {rel} (not a file that is imported)")
+            else:
+                items.append((f"{m['prefix']}/{rel}", mem_dir / rel, "memory", mem_dir))
+        _place(bundle, items, f"memory for {name}", "project memory", journal, log)
+
+    for c in bundle.context:
+        if c["scope"] == "user":
+            base, what = config_dir, "your own instructions and skills"
+        else:
+            if not used(c):
+                continue
+            new = mapped_folder(pm, c["cwd"], c.get("for"))
+            if not new or not os.path.isabs(new):
+                log(f"  instructions from {c['cwd']}: not imported, the folder on this PC could not be worked out")
+                continue
+            base, what = long_path(new), f"instructions and skills of {(path_parts(new) or ['?'])[-1]}"
+        items = []
+        for rel in c["files"]:
+            dest, parts = base / rel, rel.split("/")
+            index = dest.parent
+            for i, part in enumerate(parts[:-2]):
+                if part.startswith("agent-memory"):
+                    index = base.joinpath(*parts[:i + 2])  # each agent has its own MEMORY.md
+                    break
+            kind = context_kind(c["scope"], rel)
+            if c["scope"] == "project" and rel == "HANDOFF.md":
+                kind, handoff = "handoff", True  # a snapshot of where things stand: the newer one wins
+            items.append((f"{c['prefix']}/{rel}", dest, kind, index))
+        _place(bundle, items, what, "instructions and skills", journal, log)
+
+    here = set(installed_plugins(Path(plain(config_dir))))
+    missing = [n for n in bundle.plugins if n not in here]
+    if missing:
+        log(f"  Plugins used on the other PC and not installed here (install them in Claude): {', '.join(missing)}")
+    for path in bundle.external_imports:
+        log(f"  Move by hand if this PC lacks it (imported with @ from outside the project): {path}")
+    return handoff
+
+
+def side_copy(dest: Path, digest: str) -> tuple[Path, bool]:
+    """A free name beside dest for the incoming version, or the copy that already holds it."""
+    n = 1
+    while True:
+        side = dest.with_name(f"{dest.stem}{SIDE_MARK}{'' if n == 1 else f'-{n}'}{dest.suffix}")
+        if not side.exists():
+            return side, False
+        if file_sha(side) == digest:
+            return side, True
+        n += 1
+
+
+def _place(bundle: Bundle, items: list, what: str, title: str, journal: Journal, log) -> None:
+    """Put learned files in place without losing either side.
+
+    Missing files are added. For memory and HANDOFF.md that differ the newer one wins (the old one
+    is backed up); without a date to go by, and for other instructions, the incoming version is saved beside the
+    local one. Where every file in a folder is picked up by name, the local one is just kept."""
+    count = dict.fromkeys(("added", "updated", "beside", "kept"), 0)
+    indexes: dict[Path, list] = {}  # MEMORY.md -> [incoming contents, pointer lines]
+    kept: list[str] = []
+
+    def put(dest: Path, data: bytes, mtime) -> str:
+        status = journal.write(dest, data, title)
+        if status != "same" and mtime and not journal.dry_run:
+            with contextlib.suppress(OSError, OverflowError, ValueError):
+                os.utime(dest, (mtime, mtime))
+        return status
+
+    for name, dest, kind, index_dir in items:
+        try:
+            data = bundle.read(name)
+            mtime = bundle.files[name].get("mtime")
+            mtime = mtime if isinstance(mtime, (int, float)) and 0 < mtime < 4e9 else None
+            if kind == "memory" and dest.name == "MEMORY.md":
+                indexes.setdefault(dest, [[], []])[0].append((data, mtime))
+            elif not dest.exists():
+                count["added"] += put(dest, data, mtime) == "add"
+            elif file_sha(dest) == sha256(data):
+                continue
+            elif kind == "loaded":
+                kept.append(dest.name)
+            elif kind in ("memory", "handoff") and mtime:
+                if mtime > dest.stat().st_mtime:
+                    count["updated"] += put(dest, data, mtime) == "replace"
+                else:
+                    count["kept"] += 1
+            else:
+                side, there = side_copy(dest, sha256(data))
+                if not there:
+                    put(side, data, mtime)
+                    count["beside"] += 1
+                if kind == "memory" and side.suffix == ".md":
+                    rel = side.relative_to(index_dir).as_posix()
+                    indexes.setdefault(index_dir / "MEMORY.md", [[], []])[1].append(
+                        f"- [{dest.stem} (from another PC)]({rel}): differs from {dest.name}; compare and merge")
+        except (ValueError, OSError) as exc:
+            log(f"  {what}: {dest.name} not imported - {exc}")
+
+    for dest, (incoming, pointers) in indexes.items():
+        try:
+            old = dest.read_bytes() if dest.exists() else None
+            text = old
+            for data, _ in incoming:
+                text = data if text is None else merge_memory_index(text, data)
+            for line in pointers:
+                line = line.encode("utf-8")
+                text = line + b"\n" if not text else merge_memory_index(text, line)
+            if text != old:
+                as_is = old is None and not pointers and len(incoming) == 1
+                status = put(dest, text, incoming[0][1] if as_is else None)
+                count["added" if status == "add" else "updated"] += status != "same"
+        except (ValueError, OSError) as exc:
+            log(f"  {what}: MEMORY.md not merged - {exc}")
+
+    if any(count.values()) or kept:
+        verb = "would be " if journal.dry_run else ""
+        log(f"  {what}: {count['added']} {verb}added, {count['updated']} {verb}updated, {count['beside']} {verb}saved "
+            f"beside yours as *{SIDE_MARK}, {count['kept'] + len(kept)} of yours kept as they are")
+    if kept:
+        log(f"    kept your version of: {', '.join(kept[:8])}{' ...' if len(kept) > 8 else ''}")
 
 
 # ------------------------------------------------------------------- helpers
@@ -1730,6 +2328,22 @@ def print_bundle(bundle: Bundle, projects_dirs: list[Path]) -> None:
           f"on {m.get('platform')} (version {m.get('claudely')})")
     for s in bundle.sessions:
         print(f"  {fmt_time(s.get('activity') or 0)}  {s.get('title')}  [{bundle.local_status(s, local)}]  {s['sessionId']}")
+    print("What Claude learned:" + ("" if bundle.memory or bundle.context else " none in this zip"))
+    for mem in bundle.memory:
+        print(f"  project memory for {mem['cwd']}: {len(mem['files'])} note(s)")
+    words = {"instructions": "instruction file(s)", "loaded": "rule, skill, command, agent or workflow file(s)",
+             "memory": "agent memory file(s)", "plan": "plan(s)"}
+    for c in bundle.context:
+        kinds: dict[str, int] = {}
+        for rel in c["files"]:
+            kind = context_kind(c["scope"], rel)
+            kinds[kind] = kinds.get(kind, 0) + 1
+        print(f"  {'your user-level files' if c['scope'] == 'user' else c['cwd']}: "
+              + ", ".join(f"{n} {words[k]}" for k, n in kinds.items()))
+    if bundle.plugins:
+        print("Plugins installed on that PC (names only): " + ", ".join(bundle.plugins))
+    for path in bundle.external_imports:
+        print(f"Not in the zip, move by hand: {path}")
     print("Folders (original -> suggested on this PC):")
     for cwd in bundle.folders():
         new = suggest_folder(cwd, m.get("home"))
@@ -1756,12 +2370,16 @@ def run_cli(args) -> int:
         if not picked:
             raise SystemExit("No matching conversation to export.")
         with job(f"export to {args.export}", [args.export + ".part"]):
-            export_bundle(picked, args.export, include_extras=not args.no_extras, include_memory=not args.no_memory)
+            export_bundle(picked, args.export, include_extras=not args.no_extras, include_memory=not args.no_memory,
+                          config_dir=projects_dirs[0].parent)
         return 0
 
     if args.import_zip:
         if not args.target:
-            raise SystemExit("--import needs --to (an account, several separated by commas, or 'all').")
+            raise SystemExit("--import needs --to (one account).")
+        if "," in args.target or args.target.strip().lower() == "all":
+            raise SystemExit("--import goes to one account at a time: give a single nickname, 'current' or account id "
+                             "to --to, and run it again for another account.")
         bundle = Bundle(args.import_zip)
         targets = resolve_accounts(accounts, names, args.target)
         ids = None if (args.sessions or "all") == "all" else {w.strip() for w in args.sessions.split(",")}
@@ -1888,6 +2506,14 @@ def run_gui(args, smoke: bool = False) -> int:
             detail.pack(fill="x", padx=10)
             detail.bind("<Configure>", lambda e: detail.configure(wraplength=max(200, e.width - 4)))
 
+            row0 = ttk.Frame(self)
+            row0.pack(fill="x", **pad)
+            ttk.Label(row0, text="Before a move:").pack(side="left")
+            ttk.Button(row0, text="Copy 'before you switch' prompt",
+                       command=self.copy_prompt).pack(side="left", padx=(6, 0))
+            ttk.Label(row0, text="Paste it into the conversation so Claude saves what it learned.",
+                      foreground="#555555").pack(side="left", padx=6)
+
             row1 = ttk.Frame(self)
             row1.pack(fill="x", **pad)
             ttk.Label(row1, text="This PC:").pack(side="left")
@@ -1914,6 +2540,12 @@ def run_gui(args, smoke: bool = False) -> int:
             self.size_cache: dict = {}
             self.protocol("WM_DELETE_WINDOW", self.on_close)
             self.rescan(first=True)
+
+        def copy_prompt(self) -> None:
+            self.clipboard_clear()
+            self.clipboard_append(HANDOFF_PROMPT)
+            self.update_idletasks()
+            self.log("Prompt copied. Paste it into the conversation you are leaving and let Claude finish, then move.")
 
         # -- long operations
         def on_close(self) -> None:
@@ -2344,14 +2976,15 @@ def run_gui(args, smoke: bool = False) -> int:
             ttk.Label(body, text="Include", font="TkHeadingFont").pack(anchor="w", pady=(10, 0))
             ttk.Checkbutton(body, text="Sub-agent logs and saved tool outputs (complete history, can be large)",
                             variable=self.extras, command=self.refresh).pack(anchor="w", padx=10)
-            ttk.Checkbutton(body, text="Project memory (notes Claude saved for these folders)",
+            ttk.Checkbutton(body, text="Memory, instructions and skills Claude learned from",
                             variable=self.memory).pack(anchor="w", padx=10)
             self.size = tk.StringVar()
             ttk.Label(body, textvariable=self.size, foreground="#555555").pack(anchor="w", pady=(10, 0))
             ttk.Label(body, foreground="#8a4b00", justify="left", wraplength=app.line * 34, text=(
                 "The zip contains the full conversations, including any file contents, command output and secrets "
-                "that appeared in them. Project files themselves are NOT included; move those with git or by copying "
-                "the folder. Sign-in details are never exported.")).pack(anchor="w", pady=(8, 0))
+                "that appeared in them, and any private notes. Project files are NOT included (only Claude's own "
+                "instruction, memory and skill files); move the rest with git or by copying the folder. Sign-in "
+                "details and settings are never exported.")).pack(anchor="w", pady=(8, 0))
             btns = ttk.Frame(body)
             btns.pack(fill="x", pady=(14, 0))
             ttk.Button(btns, text="Save zip...", command=self.go).pack(side="right")
@@ -2393,7 +3026,8 @@ def run_gui(args, smoke: bool = False) -> int:
             self.destroy()
 
             def work(progress: Progress, log):
-                return export_bundle(picked, dest, include_extras=extras, include_memory=memory, log=log, progress=progress)
+                return export_bundle(picked, dest, include_extras=extras, include_memory=memory, log=log, progress=progress,
+                                     config_dir=app.projects_dirs[0].parent)
 
             def done(outcome: dict) -> None:
                 if outcome.get("cancelled"):
@@ -2442,8 +3076,8 @@ def run_gui(args, smoke: bool = False) -> int:
             self.sessions.selection_set(list(self.session_rows))
             self.sessions.bind("<<TreeviewSelect>>", lambda _e: self.refresh_folders())
 
-            ttk.Label(body, text="2. Accounts to add them to  (click to tick several)", font="TkHeadingFont").pack(anchor="w", pady=(10, 2))
-            self.accounts = tk.Listbox(body, selectmode="multiple", exportselection=False, activestyle="none",
+            ttk.Label(body, text="2. Account to add them to  (one account per move)", font="TkHeadingFont").pack(anchor="w", pady=(10, 2))
+            self.accounts = tk.Listbox(body, selectmode="browse", exportselection=False, activestyle="none",
                                        height=min(5, max(2, len(app.accounts))))
             for a in app.accounts:
                 self.accounts.insert("end", "  " + label(a, app.names))
@@ -2468,9 +3102,11 @@ def run_gui(args, smoke: bool = False) -> int:
             self.policy = ttk.Combobox(opts, state="readonly", values=list(POLICIES.values()), width=40)
             self.policy.current(0)
             self.policy.pack(side="left", padx=6)
-            self.memory = tk.BooleanVar(value=bool(bundle.memory))
-            ttk.Checkbutton(body, text="Also import project memory (existing notes on this PC are never overwritten)",
-                            variable=self.memory, state="normal" if bundle.memory else "disabled").pack(anchor="w", pady=(6, 0))
+            learned = bool(bundle.memory or bundle.context)
+            self.memory = tk.BooleanVar(value=learned)
+            ttk.Checkbutton(body, text="Memory, instructions and skills Claude learned from (newer memory wins; your "
+                            "instructions are not overwritten)", variable=self.memory,
+                            state="normal" if learned else "disabled").pack(anchor="w", pady=(6, 0))
 
             btns = ttk.Frame(body)
             btns.pack(fill="x", pady=(12, 0))
@@ -2529,14 +3165,14 @@ def run_gui(args, smoke: bool = False) -> int:
             policy = list(POLICIES)[self.policy.current()]
             folder_map = {cwd: self.folder_map[cwd] for cwd in self.bundle.folders(ids)}
             if not dry_run:
-                names = ", ".join(short_name(a, self.app.names) for a in targets)
+                names = short_name(targets[0], self.app.names)
                 msg = f"Import {len(ids)} conversation(s) into: {names}\n\nAnything replaced is backed up and can be undone."
                 live = [a for a in targets if a.signed_in]
                 for a in targets:
                     if a.leftover:
                         msg += f"\n\nWARNING: {short_name(a, self.app.names)} {LEFTOVER_WARNING}"
                 if live:
-                    msg += ("\n\nClaude is signed in to one of these accounts right now. Quit Claude completely first "
+                    msg += ("\n\nClaude is signed in to this account right now. Quit Claude completely first "
                             "(tray icon > Quit), otherwise it will not show the imported conversations and may overwrite them.")
                 if not messagebox.askokcancel("Confirm import", msg, parent=self,
                                               icon="warning" if live or any(a.leftover for a in targets) else "question"):
@@ -2691,12 +3327,12 @@ def main() -> int:
     p.add_argument("--import", dest="import_zip", metavar="ZIP", help="import a zip made by --export; needs --to")
     p.add_argument("--inspect", metavar="ZIP", help="show what a zip contains and how it compares with this PC")
     p.add_argument("--from", dest="source", metavar="ACCOUNT", help="source account (for --export also 'all', the default)")
-    p.add_argument("--to", dest="target", metavar="ACCOUNT", help="target account; --import accepts several separated by commas, or 'all'")
+    p.add_argument("--to", dest="target", metavar="ACCOUNT", help="target account (one per move)")
     p.add_argument("--sessions", metavar="WHAT", help="for --export / --import: 'all' (default), 'latest' (export only), or session ids separated by commas")
     p.add_argument("--map", action="append", metavar="OLD=NEW", help="for --import: folder on the original PC = folder on this PC (repeatable)")
     p.add_argument("--on-conflict", choices=list(POLICIES), default="newest", help="for --import: what to do with conversations already on this PC")
     p.add_argument("--no-extras", action="store_true", help="for --export: leave out sub-agent logs and saved tool outputs")
-    p.add_argument("--no-memory", action="store_true", help="for --export / --import: leave out project memory")
+    p.add_argument("--no-memory", action="store_true", help="for --export / --import: leave out memory, instructions and skills")
     p.add_argument("--keep-connectors", action="store_true", help="keep the original account's connector list in copied records")
     p.add_argument("--dry-run", action="store_true", help="show what --copy or --import would do without writing anything")
     p.add_argument("--undo", action="store_true", help="reverse the most recent copy or import")
